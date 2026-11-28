@@ -1247,6 +1247,10 @@ class PlanState(TypedDict, total=False):
     status: str
     share_status: str
     reply: str
+    work_order: list               # NEW: the Coordinator's remaining steps (which agent works next)
+    coordinator_log: list          # NEW: every assignment and report-back the Coordinator made
+    last_step: str                 # NEW: which agent just reported back to the Coordinator
+    next_step: str                 # NEW: where the Coordinator sends the work next
 
 
 # ==========================================================================
@@ -1261,6 +1265,7 @@ def load_memory(state: PlanState) -> PlanState:
     print(f"  [load_memory] {len(mems)} private records for {uid}")
     return {"memories": mems, "member": member_details(uid), "plan": "", "status": "", "reply": "",
             "plan_issues": [], "plan_fixes": 0, "progress_report": {}, "share_rid": "", "share_status": "",
+            "work_order": None, "coordinator_log": [], "last_step": "", "next_step": "",
             "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)]}
 
 
@@ -1305,8 +1310,6 @@ def understand_request(state: PlanState) -> PlanState:
     u = {"wants_plan": bool(u.get("wants_plan", True)), "pain_or_injury": bool(u.get("pain_or_injury", False)),
          "asks_question": bool(u.get("asks_question", False)), "topic": str(u.get("topic") or "training"),
          "this_week_notes": str(u.get("this_week_notes", "") or ""), "profile_updates": u.get("profile_updates", []) or []}
-    if u["asks_question"] and u["wants_plan"] and u["topic"] in ("nutrition", "other"):
-        u["wants_plan"] = False            # "give me a meal plan" is a question, not a training plan
     print(f"  [understand_request] wants_plan={u['wants_plan']} question={u['asks_question']} topic={u['topic']} "
           f"pain={u['pain_or_injury']} updates={len(u['profile_updates'])}")
     return {"understanding": u}
@@ -1356,9 +1359,11 @@ def safety_response(state: PlanState) -> PlanState:
 
 
 def acknowledge(state: PlanState) -> PlanState:
-    print("  [acknowledge] profile updated, no plan requested")
+    changed = [m for m in state.get("memory_log", []) if m.get("result") in ("created", "corrected")]
+    print("  [acknowledge] " + ("profile updated, no plan requested" if changed else "nothing to do"))
     return {"status": "profile_updated", "route": "acknowledge",
-            "reply": "Got it, I've updated your profile. Ask me whenever you want next week's plan."}
+            "reply": ("Got it, I've updated your profile. Ask me whenever you want next week's plan." if changed else
+                      "Got it. Ask me for next week's plan, a meal plan, or how you're progressing.")}
 
 
 COACH_PROMPT = """You are FitPlan's coach. A gym member asked a question that is not a training-plan request.
@@ -1394,7 +1399,7 @@ def coach_answer(state: PlanState) -> PlanState:
     text = llm.invoke(COACH_PROMPT.format(profile=json.dumps(profile), member=json.dumps(state.get("member") or {}),
                                           training=json.dumps(training), question=state["request"])).content
     print(f"  [coach_answer] topic={state['understanding'].get('topic')} -> answered ({len(text.split())} words), nothing stored")
-    return {"status": "answered", "route": "coach_answer", "reply": text.strip()}
+    return {"status": "answered", "route": "coach_answer", "reply": text.strip(), "last_step": "coach_answer"}
 
 
 def starter_setup(state: PlanState) -> PlanState:
@@ -1404,7 +1409,7 @@ def starter_setup(state: PlanState) -> PlanState:
                             "with light weights, 2-3 sets, technique focus.").strip()
     report = {"summary": "No workouts logged yet, so this is a gentle starter week.", "findings": [],
               "adherence": "-", "readiness": None, "zone": None}
-    return {"understanding": u, "route": "starter_setup", "progress_report": report,
+    return {"understanding": u, "route": "starter_setup", "progress_report": report, "last_step": "starter_setup",
             "history": {"has_history": False}, "recovery": get_recovery_status.invoke({"athlete_id": state["athlete_id"]})}
 
 
@@ -1497,9 +1502,9 @@ def progress_analyst(state: PlanState) -> PlanState:
                                                          "minutes": steady["minutes"], "equipment": steady["equipment"],
                                                          "level": prof.get("experience_level", "beginner").lower(),
                                                          "exercises": steady["exercises"], "why": sug.get("why", "")})
-    print(f"  [handoff] progress_analyst -> planner : ProgressReport v1 ({len(report['findings'])} findings)")
+    print(f"  [progress_analyst] reports back to the Coordinator: ProgressReport v1 ({len(report['findings'])} findings)")
     return {"progress_report": report, "history": history, "recovery": recovery, "route": "progress_analyst",
-            "share_rid": share_rid}
+            "share_rid": share_rid, "last_step": "progress_analyst"}
 
 
 # ==========================================================================
@@ -1627,23 +1632,23 @@ def planner(state: PlanState) -> PlanState:
     fixes = state.get("plan_fixes", 0)
     if not issues:
         print("  [plan_check] passed: loads, training days and session length")
-        return {"messages": new + [reply], "plan": reply.content, "plan_issues": []}
+        return {"messages": new + [reply], "plan": reply.content, "plan_issues": [], "last_step": "planner"}
     for i in issues:
         print(f"  [plan_check] {i}")
     if fixes < MAX_PLAN_FIXES:
         fix = HumanMessage("Your plan breaks these rules:\n- " + "\n- ".join(issues) + "\nFix only these and return the full plan.")
         return {"messages": new + [reply, fix], "plan": reply.content, "plan_issues": issues, "plan_fixes": fixes + 1}
-    return {"messages": new + [reply], "plan": reply.content, "plan_issues": issues}
+    return {"messages": new + [reply], "plan": reply.content, "plan_issues": issues, "last_step": "planner"}
 
 
-def route_after_planner(state: PlanState) -> Literal["tools", "planner", "human_approval"]:
-    """ROUTE 2: call tools, fix a failed plan check, or ask the member."""
+def route_after_planner(state: PlanState) -> Literal["tools", "planner", "coordinator"]:
+    """ROUTE 2: call tools, fix a failed plan check, or report the finished plan back to the Coordinator."""
     last = state["messages"][-1]
     if getattr(last, "tool_calls", None):
         return "tools"
     if isinstance(last, HumanMessage):
         return "planner"
-    return "human_approval"
+    return "coordinator"
 
 
 # ==========================================================================
@@ -1674,7 +1679,7 @@ def route_after_approval(state: PlanState) -> Literal["save_plan", "revise", "no
 def revise(state: PlanState) -> PlanState:
     n = state.get("revisions", 0) + 1
     print(f"  [revise] revision {n}: feedback to the Plan Coach (the ProgressReport is reused, not recomputed)")
-    return {"revisions": n, "plan_fixes": 0, "plan_issues": [],
+    return {"revisions": n, "plan_fixes": 0, "plan_issues": [], "last_step": "revise",
             "messages": [HumanMessage(f"The member rejected this plan. Feedback: {state['feedback']}. "
                                       "Revise it, keep the same format and still act on the ProgressReport.")]}
 
@@ -1938,13 +1943,136 @@ print("My calendar ready. Plan parsing example:", parse_item("Barbell Bench Pres
 
 
 # ==========================================================================
+# Cell 15c - AGENT 3: the Coordinator (decides which agent works on what)
+# ==========================================================================
+# > NEW (professor's feedback). The Coordinator sits in the middle of the team:
+# >   1. It reads each request and ASSIGNS the work: which agents, in which order, and why
+# >      (an LLM decision, checked by code rules).
+# >   2. Every agent REPORTS BACK to the Coordinator when it finishes.
+# >   3. The Coordinator then DISPATCHES the next step: it hands the Progress Checker's
+# >      ProgressReport to the Plan Coach, sends a finished plan to the member for approval,
+# >      or ends the run. Every decision is printed and kept in state["coordinator_log"].
+# > Safety stays in code: pain or a medical condition always goes to the safety reply.
+AGENTS = {"progress_analyst": "Progress Checker", "planner": "Plan Coach", "coach_answer": "Coach",
+          "safety_response": "Safety reply", "acknowledge": "Profile update", "starter_setup": "Starter week",
+          "human_approval": "Member approval", "finalize": "Finish"}
+ASSIGNABLE = ["coach_answer", "progress_analyst", "planner", "acknowledge"]
+
+COORDINATOR_PROMPT = """You are the Coordinator of FitPlan, a team of AI agents that help a gym member.
+Decide which agents must work on this request, and in what order.
+
+Agents you can assign:
+- "progress_analyst" (Progress Checker): reviews the member's recent training, rest score and every lift and
+  writes a ProgressReport. Needed before any new plan, and alone for questions like "how am I progressing?".
+- "planner" (Plan Coach): writes next week's training plan from the ProgressReport. Use it when the member
+  wants a training plan or a change to their plan.
+- "coach_answer" (Coach): answers questions that are not a training plan: meal plans, food, protein, sleep,
+  recovery, technique, motivation, or anything else.
+- "acknowledge": nothing to do except confirm a profile update the member gave.
+
+Message: {request}
+What the reader found: {understanding}
+The member has training history: {has_history}
+
+Return JSON only, no code fence: {{"steps": ["..."], "why": "one short sentence"}}
+Rules: use only the names above; the Plan Coach always comes after the Progress Checker; when the message
+also asks a question, put "coach_answer" first."""
+
+
+def fallback_steps(u):
+    """Code rules used when the model's answer can't be used (the same rules as Project 1's Route 1)."""
+    steps = ["coach_answer"] if u.get("asks_question") else []
+    if u.get("wants_plan"):
+        steps += ["progress_analyst", "planner"]
+    return steps or ["acknowledge"]
+
+
+def plan_work(state):
+    """The Coordinator's assignment: (steps, why, decided_by)."""
+    u = state["understanding"]
+    if u.get("pain_or_injury"):
+        return ["safety_response"], "the member mentioned pain or a medical condition, so the safety rule applies", "safety rule (code)"
+    with contextlib.redirect_stdout(io.StringIO()):
+        has_history = get_training_history.invoke({"athlete_id": state["athlete_id"]})["has_history"]
+    out = parse_json(llm.invoke(COORDINATOR_PROMPT.format(
+        request=state["request"], has_history=has_history,
+        understanding=json.dumps({k: u.get(k) for k in ["wants_plan", "asks_question", "topic"]}))).content)
+    steps = [str(x) for x in (out.get("steps") or []) if str(x) in ASSIGNABLE] if isinstance(out, dict) else []
+    why, by = str(out.get("why") or "").strip() if isinstance(out, dict) else "", "Coordinator (LLM)"
+    if not steps:
+        steps, why, by = fallback_steps(u), "the model's answer could not be used, so the code rules decided", "code rules"
+    steps = list(dict.fromkeys(steps))                       # checks in code on the LLM's choice:
+    if "acknowledge" in steps and len(steps) > 1:
+        steps.remove("acknowledge")                          # real work beats a plain acknowledgement
+    if "planner" in steps and "progress_analyst" not in steps:
+        steps.insert(steps.index("planner"), "progress_analyst")   # no plan without a ProgressReport
+    if "coach_answer" in steps:
+        steps = ["coach_answer"] + [x for x in steps if x != "coach_answer"]
+    if not has_history and "progress_analyst" in steps:
+        steps = [("starter_setup" if x == "progress_analyst" else x) for x in steps if not (x == "progress_analyst" and "planner" not in steps)]
+        why += " (no workouts logged yet, so a starter week replaces the review)"
+    return steps or ["acknowledge"], why or "matches the request", by
+
+
+def coordinator(state: PlanState) -> PlanState:
+    log = list(state.get("coordinator_log") or [])
+    order, last, upd = state.get("work_order"), state.get("last_step") or "", {}
+    if order is None:                                        # a new request: assign the work
+        order, why, by = plan_work(state)
+        print(f"  [coordinator] assigns: {' -> '.join(AGENTS[x] for x in order)}  ({by}: {why})")
+        log.append({"event": "assign", "steps": order, "why": why, "by": by})
+    else:                                                    # an agent reported back
+        rep_ = state.get("progress_report") or {}
+        note = {"progress_analyst": f"Progress Checker reported back with a ProgressReport ({len(rep_.get('findings', []))} findings)",
+                "starter_setup": "Starter week prepared (no workouts to review yet)",
+                "planner": "Plan Coach reported back: plan ready" + (f", {len(state['plan_issues'])} plan-check issue(s)"
+                                                                     if state.get("plan_issues") else ", plan check passed"),
+                "coach_answer": "Coach reported back: question answered",
+                "revise": "Member asked for changes: only the Plan Coach reworks the plan, with the same ProgressReport"}.get(last, f"{last} finished")
+        print(f"  [coordinator] {note}")
+        log.append({"event": "report_back", "from": last, "note": note})
+        if last == "revise":
+            order = ["planner"] + list(order)
+    if order:
+        nxt, rest = order[0], list(order[1:])
+        if nxt == "planner" and last in ("progress_analyst", "starter_setup"):
+            n = len((state.get("progress_report") or {}).get("findings", []))
+            print(f"  [handoff] coordinator: progress_analyst -> planner : ProgressReport v1 ({n} findings)")
+    else:
+        rest = []
+        if state.get("plan") and last == "planner":
+            nxt = "human_approval"
+        elif state.get("progress_report", {}).get("findings") and not state.get("plan"):
+            rep_ = state["progress_report"]                # progress question only: the report is the answer
+            lines = "\n".join(f"- **{f.get('topic')}:** {f.get('finding')} → {f.get('action')}" for f in rep_["findings"])
+            upd = {"reply": f"{rep_.get('summary', '')}\n\n{lines}", "status": "reviewed"}
+            nxt = "finalize"
+        else:
+            nxt = "finalize"
+    print(f"  [coordinator] next: {AGENTS.get(nxt, nxt)}")
+    log.append({"event": "dispatch", "to": nxt})
+    return {**upd, "work_order": rest, "next_step": nxt, "coordinator_log": log}
+
+
+def route_from_coordinator(state: PlanState) -> Literal["safety_response", "coach_answer", "acknowledge", "starter_setup",
+                                                        "progress_analyst", "planner", "human_approval", "finalize"]:
+    """The Coordinator's dispatch decides where the graph goes next."""
+    return state["next_step"]
+
+
+print("Coordinator ready. Example (no model call): fallback for a plan + meal question ->",
+      fallback_steps({"wants_plan": True, "asks_question": True}))
+
+
+# ==========================================================================
 # Cell 16 - Build the graph with the SQLite checkpointer
 # ==========================================================================
-# > 16 nodes, 4 conditional routes (request type, planner loop, member decision, share needed?). Conversations are checkpointed in fitplan_checkpoints.db.
+# > 17 nodes. The Coordinator (Agent 3) assigns work and every agent reports back to it; conditional
+# > routes: Coordinator dispatch, planner loop, member decision, share needed?. Conversations are checkpointed in fitplan_checkpoints.db.
 def build_app(checkpoint_path=CHECKPOINT_DB, the_store=None):
     b = StateGraph(PlanState)
     for name, fn in [("load_memory", load_memory), ("understand_request", understand_request),
-                     ("update_memory", update_memory), ("safety_response", safety_response),
+                     ("update_memory", update_memory), ("coordinator", coordinator), ("safety_response", safety_response),
                      ("acknowledge", acknowledge), ("coach_answer", coach_answer), ("starter_setup", starter_setup),
                      ("progress_analyst", progress_analyst), ("planner", planner), ("tools", ToolNode(plan_tools)),
                      ("human_approval", human_approval), ("revise", revise), ("save_plan", save_plan),
@@ -1953,18 +2081,19 @@ def build_app(checkpoint_path=CHECKPOINT_DB, the_store=None):
     b.add_edge(START, "load_memory")
     b.add_edge("load_memory", "understand_request")
     b.add_edge("understand_request", "update_memory")
-    b.add_conditional_edges("update_memory", route_request,
-                            ["safety_response", "coach_answer", "acknowledge", "starter_setup", "progress_analyst"])
-    b.add_edge("starter_setup", "planner")
-    b.add_edge("progress_analyst", "planner")                 # the HAND-OFF
-    b.add_conditional_edges("planner", route_after_planner, ["tools", "planner", "human_approval"])
+    b.add_edge("update_memory", "coordinator")                # every request goes to the Coordinator first
+    b.add_conditional_edges("coordinator", route_from_coordinator,
+                            ["safety_response", "coach_answer", "acknowledge", "starter_setup", "progress_analyst",
+                             "planner", "human_approval", "finalize"])
+    for agent in ["progress_analyst", "starter_setup", "coach_answer", "revise"]:
+        b.add_edge(agent, "coordinator")                       # agents report back to the Coordinator
+    b.add_conditional_edges("planner", route_after_planner, ["tools", "planner", "coordinator"])
     b.add_edge("tools", "planner")
     b.add_conditional_edges("human_approval", route_after_approval, ["save_plan", "revise", "not_saved"])
-    b.add_edge("revise", "planner")
     b.add_conditional_edges("save_plan", route_after_plan, ["approve_share", "finalize"])
     b.add_conditional_edges("not_saved", route_after_plan, ["approve_share", "finalize"])
     b.add_edge("approve_share", "finalize")
-    for n in ["safety_response", "acknowledge", "coach_answer"]:
+    for n in ["safety_response", "acknowledge"]:
         b.add_edge(n, "finalize")
     b.add_edge("finalize", END)
     saver = SqliteSaver(sqlite3.connect(checkpoint_path, check_same_thread=False))
@@ -3399,13 +3528,29 @@ with gr.Blocks(title="FitPlan") as demo:
                         text = "Plan written and safety-checked: fits your days, time and weight targets"
                 if node == "tools":
                     continue
+                if node == "coordinator":                    # Agent 3: assignments, report-backs and hand-offs
+                    lg, nxt = upd.get("coordinator_log") or [], upd.get("next_step")
+                    ev = next((e for e in reversed(lg) if e["event"] in ("assign", "report_back")), None)
+                    if ev and ev["event"] == "assign":
+                        add(d, "Coordinator assigned the work: " + ", then ".join(AGENTS.get(x, x) for x in ev["steps"]),
+                            "Coordinator", "done", f"[coordinator] {ev['by']}: {ev['why']}")
+                    elif ev:
+                        add(d, ev["note"].replace(" reported back", " reported back to the Coordinator"), "Coordinator", "done",
+                            f"[coordinator] report back from {ev['from']} -> next: {nxt}")
+                    if nxt == "planner" and d["report"] and not d["handed"]:
+                        d["handed"] = True
+                        add(d, "Coordinator handed the progress report to the Plan Coach", "Hand-off", "done",
+                            f"[handoff] coordinator: progress_analyst -> planner : ProgressReport v1 "
+                            f"({len(d['report'].get('findings', []))} findings)")
+                    if upd.get("reply"):
+                        d["reply"] = upd["reply"]
+                    if upd.get("status") == "reviewed":
+                        d["coach"] = ("ready", "Not needed this time")
+                    continue
                 if node == "progress_analyst":
                     d["report"] = upd.get("progress_report") or {}
-                    d["handed"] = True
-                    d["checker"] = ("done", "Report finished and handed over")
+                    d["checker"] = ("done", "Report finished and sent to the Coordinator")
                     add(d, text, who, "done", last_log)
-                    add(d, "Progress report handed to the Plan Coach", "Hand-off", "done",
-                        f"[handoff] ProgressReport v1 ({len(d['report'].get('findings', []))} findings)")
                     if upd.get("share_rid"):
                         add(d, "Suggested one of your steady workouts for the community (you decide later)",
                             "Progress Checker", "done", f"propose_share -> {upd['share_rid']} pending")
