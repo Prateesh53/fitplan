@@ -540,6 +540,17 @@ for t in get_progression_targets.invoke({"athlete_id": "test-member-A"})[:4]:
 # > suggest sharing workouts. NEW: last sign-in time and sign-in count (for the members list
 # > and the admin page). The two TEST members get a random password nobody knows.
 MIN_AGE = 16
+DEFAULT_TIME, DEFAULT_TZ = "18:30", "America/Chicago"
+TIMEZONES = ["America/Chicago", "America/New_York", "America/Denver", "America/Los_Angeles", "Asia/Kolkata",
+             "Europe/London", "UTC"]
+WORKOUT_TIMES = [f"{h:02d}:{m:02d}" for h in range(5, 23) for m in (0, 30)]
+
+
+def time_label(hhmm):
+    h, m = map(int, (hhmm or DEFAULT_TIME).split(":"))
+    return f"{(h - 1) % 12 + 1}:{m:02d} {'am' if h < 12 else 'pm'}"
+
+
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 PROFILE_TO_MEMORY = ["goal", "training_days", "split", "equipment", "session_minutes",
                      "experience_level", "exercise_preferences"]
@@ -570,9 +581,14 @@ with db() as conn:
         status TEXT, created_at TEXT);
     """)
     have = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
-    for col, kind in [("last_login", "TEXT"), ("login_count", "INTEGER DEFAULT 0")]:
+    for col, kind in [("last_login", "TEXT"), ("login_count", "INTEGER DEFAULT 0"),
+                      ("email_verified", "INTEGER DEFAULT 0"), ("verified_at", "TEXT")]:
         if col not in have:                 # older database files get the new columns added
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {kind}")
+    have = {r[1] for r in conn.execute("PRAGMA table_info(profiles)")}
+    for col, kind in [("workout_time", "TEXT"), ("timezone", "TEXT")]:     # NEW: for Google Calendar events
+        if col not in have:
+            conn.execute(f"ALTER TABLE profiles ADD COLUMN {col} {kind}")
 
 
 def hash_password(password, salt=None):
@@ -651,7 +667,7 @@ def to_metric(units, height, weight):
 
 
 def save_profile(user_id, name, dob, sex, units, height, weight, goal, level, days, minutes,
-                 equipment, split, prefs, watch, consent, share_ok):
+                 equipment, split, prefs, watch, consent, share_ok, workout_time=None, tz=None):
     """Validate and save the profile form. Returns (ok, message)."""
     age = calc_age(dob)
     if not (name or "").strip():
@@ -673,8 +689,12 @@ def save_profile(user_id, name, dob, sex, units, height, weight, goal, level, da
     if not days:
         return False, "Please pick at least one training day."
     days_txt = ", ".join(d for d in DAYS if d in days)
+    workout_time = workout_time if workout_time in WORKOUT_TIMES else DEFAULT_TIME
+    tz = tz if tz in TIMEZONES else DEFAULT_TZ
     with db() as conn:
-        conn.execute("""INSERT INTO profiles VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        conn.execute("""INSERT INTO profiles (user_id, display_name, dob, sex, units, height_cm, weight_kg, goal,
+            experience_level, training_days, session_minutes, equipment, split, exercise_preferences, has_watch,
+            consent_llm, share_suggestions, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, dob=excluded.dob,
             sex=excluded.sex, units=excluded.units, height_cm=excluded.height_cm, weight_kg=excluded.weight_kg,
             goal=excluded.goal, experience_level=excluded.experience_level, training_days=excluded.training_days,
@@ -685,6 +705,7 @@ def save_profile(user_id, name, dob, sex, units, height, weight, goal, level, da
             (user_id, name.strip(), str(dob)[:10], sex, units, h, w, goal, level, days_txt, int(minutes),
              equipment, split, (prefs or "").strip(), int(watch == "Yes"), int(bool(consent)),
              int(bool(share_ok)), datetime.now().isoformat(timespec="seconds")))
+        conn.execute("UPDATE profiles SET workout_time=?, timezone=? WHERE user_id=?", (workout_time, tz, user_id))
     return True, "Profile saved."
 
 
@@ -696,7 +717,7 @@ def get_profile(user_id):
 
 def get_user(user_id):
     with db() as conn:
-        row = conn.execute("SELECT user_id, username, email, name, created_at FROM users WHERE user_id=?",
+        row = conn.execute("SELECT user_id, username, email, name, created_at, email_verified, verified_at FROM users WHERE user_id=?",
                            (user_id,)).fetchone()
     return dict(row) if row else None
 
@@ -712,9 +733,9 @@ def create_test_member(user_id, name, *profile):
         if conn.execute("SELECT 1 FROM users WHERE user_id=?", (user_id,)).fetchone():
             return
         salt, pw_hash = hash_password(secrets.token_hex(16))
-        conn.execute("INSERT INTO users (user_id, username, email, name, salt, pw_hash, created_at) VALUES (?,?,?,?,?,?,?)",
-                     (user_id, user_id, f"{user_id}@fitplan.test", name, salt, pw_hash,
-                      datetime.now().isoformat(timespec="seconds")))
+        conn.execute("INSERT INTO users (user_id, username, email, name, salt, pw_hash, created_at, email_verified) "
+                     "VALUES (?,?,?,?,?,?,?,1)", (user_id, user_id, f"{user_id}@fitplan.test", name, salt, pw_hash,
+                                                 datetime.now().isoformat(timespec="seconds")))
     save_profile(user_id, name, *profile)
 
 
@@ -739,17 +760,24 @@ print("Validation:", create_account("", "x", "a", "b")[1], "|", create_account("
 
 
 # ==========================================================================
-# Cell 8b - Emails: "account created" and "reset your password" (Gmail)
+# Cell 8b - Emails: a 6-digit code to verify the email, and "reset your password" (Gmail API)
 # ==========================================================================
-# > NEW. FitPlan sends real emails through Gmail. Create a Gmail App password
-# > (Google Account > Security > 2-Step Verification > App passwords) and add two
-# > Colab secrets: FITPLAN_EMAIL (the Gmail address) and FITPLAN_EMAIL_PASSWORD (the
-# > 16-character app password). Nothing is written in the code.
+# > FitPlan sends real emails from one Gmail account through the Gmail API (HTTPS, so it also
+# > works on Render, where normal email sending is blocked). Secrets, never in the code:
+# >   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET  the Google Cloud "Web application" client
+# >   GMAIL_SENDER, GMAIL_REFRESH_TOKEN       the sending Gmail and its long-lasting key
+# >                                           (made once with the /google/sender page, Cell 8c)
+# > Older options still work: Brevo (BREVO_API_KEY) or a Gmail App password over SMTP
+# > (FITPLAN_EMAIL + FITPLAN_EMAIL_PASSWORD; blocked on Render).
+# > Email check: at sign-up FitPlan emails a 6-digit code. Only its SHA-256 hash is stored, it
+# > works once, for 15 minutes, 5 tries at most, 5 codes per hour. The account opens after the
+# > code is entered. When email isn't set up at all, the check is skipped.
 # > Reset links: random token, only its SHA-256 hash is stored, valid 30 minutes,
 # > works once, at most 3 requests per hour per email. Every email is logged
 # > (who, what kind, sent or failed) in fitplan_users.db, table "emails".
 import smtplib
 import threading
+from datetime import timedelta
 from email.message import EmailMessage
 
 RESET_MINUTES = 30
@@ -767,15 +795,62 @@ def secret(name):
     return (v or "").strip()
 
 
-EMAIL_FROM = secret("FITPLAN_EMAIL")
+GOOGLE_CLIENT_ID = secret("GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_SECRET = secret("GOOGLE_CLIENT_SECRET")
+GMAIL_REFRESH_TOKEN = secret("GMAIL_REFRESH_TOKEN")
+GOOGLE_FAKE = os.environ.get("FITPLAN_GOOGLE_FAKE") == "1"     # offline tests: a pretend Google (Cell 8c)
+EMAIL_FROM = secret("GMAIL_SENDER") or secret("FITPLAN_EMAIL")
 EMAIL_PASSWORD = secret("FITPLAN_EMAIL_PASSWORD").replace(" ", "")
 BREVO_KEY = secret("BREVO_API_KEY")                             # Hugging Face: Gmail is blocked there, Brevo works over HTTPS
 EMAIL_TEST_DIR = os.environ.get("FITPLAN_EMAIL_TEST_DIR")      # tests only: save emails as files instead of sending
-EMAIL_VIA = ("test files" if EMAIL_TEST_DIR else "Brevo" if (BREVO_KEY and EMAIL_FROM) else
-             "Gmail" if (EMAIL_FROM and EMAIL_PASSWORD) else "")
+
+
+def pick_email_way():
+    if EMAIL_TEST_DIR:
+        return "test files"
+    if EMAIL_FROM and GMAIL_REFRESH_TOKEN and GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
+        return "Gmail API"
+    if BREVO_KEY and EMAIL_FROM:
+        return "Brevo"
+    return "Gmail" if (EMAIL_FROM and EMAIL_PASSWORD) else ""
+
+
+EMAIL_VIA = pick_email_way()
 EMAIL_READY = bool(EMAIL_VIA)
-APP_URL = os.environ.get("FITPLAN_APP_URL", "").rstrip("/") or \
-    (f"https://{os.environ['SPACE_HOST']}" if os.environ.get("SPACE_HOST") else "")     # the Space's own address
+APP_URL = (os.environ.get("FITPLAN_APP_URL") or os.environ.get("APP_URL") or os.environ.get("RENDER_EXTERNAL_URL") or
+           (f"https://{os.environ['SPACE_HOST']}" if os.environ.get("SPACE_HOST") else "")).rstrip("/")
+CODE_MINUTES, CODE_TRIES, CODES_PER_HOUR = 15, 5, 5
+
+
+def google_call(method, url, token=None, form=None, body=None):
+    """One HTTPS call to Google (token, Gmail or Calendar). Returns the JSON answer; raises on an error."""
+    if GOOGLE_FAKE:
+        return FAKE_GOOGLE.handle(method, url, token, form, body)
+    import urllib.request
+    import urllib.parse
+    import urllib.error
+    headers, data = {"accept": "application/json"}, None
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+    if form is not None:
+        data, headers["content-type"] = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
+    elif body is not None:
+        data, headers["content-type"] = json.dumps(body).encode(), "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:300].decode(errors="ignore")
+        raise RuntimeError(f"Google said {e.code}: {detail}") from None
+    return json.loads(raw) if raw else {}
+
+
+def google_access_token(refresh_token):
+    """Swap a long-lasting refresh token for a one-hour access token."""
+    return google_call("POST", "https://oauth2.googleapis.com/token",
+                       form={"client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
+                             "refresh_token": refresh_token, "grant_type": "refresh_token"})["access_token"]
 
 
 def log_email(to, kind, subject, status):
@@ -811,6 +886,11 @@ def send_email(to, kind, subject, text, html_body):
             os.makedirs(EMAIL_TEST_DIR, exist_ok=True)
             with open(os.path.join(EMAIL_TEST_DIR, f"{time.time_ns()}-{kind}.eml"), "wb") as f:
                 f.write(bytes(msg))
+        elif EMAIL_VIA == "Gmail API":
+            import base64
+            raw = base64.urlsafe_b64encode(bytes(msg)).decode()
+            google_call("POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+                        token=google_access_token(GMAIL_REFRESH_TOKEN), body={"raw": raw})
         elif EMAIL_VIA == "Brevo":
             import urllib.request
             req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", method="POST",
@@ -828,7 +908,7 @@ def send_email(to, kind, subject, text, html_body):
         return True, "sent"
     except Exception as e:
         log_email(to, kind, subject, f"failed: {type(e).__name__}")
-        print(f"  [email] could not send '{kind}' email: {type(e).__name__}")
+        print(f"  [email] could not send '{kind}' email: {type(e).__name__}: {str(e)[:160]}")
         return False, "failed"
 
 
@@ -933,7 +1013,8 @@ def reset_password(token, password, confirm):
     salt, pw_hash = hash_password(password)
     now = datetime.now().isoformat(timespec="seconds")
     with db() as conn:
-        conn.execute("UPDATE users SET salt=?, pw_hash=? WHERE user_id=?", (salt, pw_hash, uid))
+        conn.execute("UPDATE users SET salt=?, pw_hash=?, email_verified=1, verified_at=COALESCE(verified_at, ?) "
+                     "WHERE user_id=?", (salt, pw_hash, now, uid))     # the reset link proves they own the inbox
         conn.execute("UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at IS NULL", (now, uid))
         user = conn.execute("SELECT name, email FROM users WHERE user_id=?", (uid,)).fetchone()
     send_in_background(user["email"], "password_changed", "Your FitPlan password was changed",
@@ -945,9 +1026,391 @@ def reset_password(token, password, confirm):
     return True, "Your password is changed. Sign in with your new password."
 
 
+# ---------------- Email check: a 6-digit code ----------------
+with db() as conn:
+    conn.execute("""CREATE TABLE IF NOT EXISTS email_codes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, code_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, tries INTEGER DEFAULT 0)""")
+
+
+def code_hash(uid, code):
+    return hashlib.sha256(f"{uid}:{code}".encode()).hexdigest()
+
+
+def needs_email_check(uid):
+    """True when email works on this FitPlan and the member hasn't confirmed their address yet."""
+    if not EMAIL_READY or is_test_member(uid):
+        return False
+    with db() as conn:
+        row = conn.execute("SELECT email_verified FROM users WHERE user_id=?", (uid,)).fetchone()
+    return bool(row) and not row["email_verified"]
+
+
+def send_email_code(uid):
+    """Email a new 6-digit code (older unused codes stop working). Returns (ok, message)."""
+    user = get_user(uid)
+    if not user:
+        return False, "That account was not found."
+    now = datetime.now()
+    with db() as conn:
+        recent = conn.execute("SELECT COUNT(*) FROM email_codes WHERE user_id=? AND created_at>?",
+                              (uid, (now - timedelta(hours=1)).isoformat(timespec="seconds"))).fetchone()[0]
+        if recent >= CODES_PER_HOUR:
+            return False, "You asked for a lot of codes. Please wait an hour, or use the last code we sent."
+        conn.execute("UPDATE email_codes SET used_at='replaced' WHERE user_id=? AND used_at IS NULL", (uid,))
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        conn.execute("INSERT INTO email_codes (user_id, code_hash, created_at, expires_at) VALUES (?,?,?,?)",
+                     (uid, code_hash(uid, code), now.isoformat(timespec="seconds"),
+                      (now + timedelta(minutes=CODE_MINUTES)).isoformat(timespec="seconds")))
+    name = user["name"] or "there"
+    text = (f"Hi {name},\n\nYour FitPlan code is {code}\n\nEnter it in FitPlan to confirm your email. It works once, "
+            f"for {CODE_MINUTES} minutes.\nIf you didn't sign up for FitPlan, ignore this email.\n\nFitPlan")
+    page = email_page(f"Your FitPlan code: {code}",
+                      [f"Hi {html.escape(name)}, enter this code in FitPlan to confirm your email:",
+                       f"<span style='display:inline-block;font-family:Consolas,monospace;font-size:30px;letter-spacing:6px;"
+                       f"background:#EFF6FF;color:#1E3A8A;border-radius:10px;padding:12px 20px'>{code}</span>",
+                       f"It works once, for {CODE_MINUTES} minutes. If you didn't sign up for FitPlan, ignore this email."])
+    ok, status = send_email(user["email"], "email_code", f"Your FitPlan code: {code}", text, page)
+    print(f"  [email] code for {uid}: {'sent' if ok else status} (only its hash is saved, expires in {CODE_MINUTES} min)")
+    if not ok:
+        return False, "We couldn't send the email just now. Please try again in a minute."
+    return True, f"We sent a 6-digit code to {user['email']}."
+
+
+def verify_email_code(uid, code):
+    """Check a code. Returns (ok, message). Wrong codes count as tries."""
+    code = re.sub(r"\D", "", code or "")
+    if len(code) != 6:
+        return False, "Please enter the 6 digits from the email."
+    now = datetime.now().isoformat(timespec="seconds")
+    with db() as conn:
+        row = conn.execute("SELECT * FROM email_codes WHERE user_id=? AND used_at IS NULL ORDER BY id DESC LIMIT 1",
+                           (uid,)).fetchone()
+        if not row:
+            return False, "That code is no longer active. Send a new code."
+        if row["expires_at"] < now:
+            return False, "That code has expired. Send a new code."
+        if row["tries"] >= CODE_TRIES:
+            return False, "Too many wrong tries. Send a new code."
+        if row["code_hash"] != code_hash(uid, code):
+            conn.execute("UPDATE email_codes SET tries=tries+1 WHERE id=?", (row["id"],))
+            left = CODE_TRIES - row["tries"] - 1
+            return False, f"That code doesn't match. {left} {'try' if left == 1 else 'tries'} left." if left else \
+                "That code doesn't match, and that was the last try. Send a new code."
+        conn.execute("UPDATE email_codes SET used_at=? WHERE id=?", (now, row["id"]))
+        conn.execute("UPDATE users SET email_verified=1, verified_at=? WHERE user_id=?", (now, uid))
+    print(f"  [email] {uid} confirmed their email")
+    return True, "Your email is verified."
+
+
 print("Email:", "test mode (emails saved as files)" if EMAIL_TEST_DIR else
       f"ready via {EMAIL_VIA} (sending from {EMAIL_FROM})" if EMAIL_READY else
       "off (optional: add FITPLAN_EMAIL + FITPLAN_EMAIL_PASSWORD to send sign-up and reset emails)")
+
+
+# ==========================================================================
+# Cell 8c - Google Calendar: each member connects their own Google Calendar
+# ==========================================================================
+# > NEW. "Connect Google Calendar" opens Google's sign-in. FitPlan asks only for the scope
+# > calendar.app.created: it can make its own "FitPlan workouts" calendar and change events in
+# > THAT calendar only, never the member's other calendars. Each saved plan becomes one event per
+# > workout day (at the member's usual workout time, with a reminder 30 minutes before). When a new
+# > plan is saved for the same week, the old events are replaced. Disconnect deletes the FitPlan
+# > calendar and revokes the access. A random "state" value protects the sign-in from forgery.
+# > The member's Google key (refresh token) stays in fitplan_users.db and is never shown.
+# > /google/sender (only with the FITPLAN_SETUP_KEY secret) makes the Gmail key for Cell 8b once.
+import urllib.parse
+from zoneinfo import ZoneInfo
+
+CAL_SCOPE = "https://www.googleapis.com/auth/calendar.app.created"
+GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.send"
+CAL_API = "https://www.googleapis.com/calendar/v3"
+SETUP_KEY = secret("FITPLAN_SETUP_KEY")
+CAL_READY = bool(GOOGLE_FAKE or (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET))
+
+with db() as conn:
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS google_links (
+        user_id TEXT PRIMARY KEY, refresh_token TEXT NOT NULL, calendar_id TEXT, connected_at TEXT,
+        last_sync TEXT, last_error TEXT);
+    CREATE TABLE IF NOT EXISTS google_events (
+        user_id TEXT, plan_id TEXT, week_start TEXT, day_idx INTEGER, event_id TEXT,
+        PRIMARY KEY (user_id, plan_id, day_idx));
+    CREATE TABLE IF NOT EXISTS oauth_states (
+        state TEXT PRIMARY KEY, user_id TEXT, kind TEXT, redirect_uri TEXT, created_at TEXT, used_at TEXT);
+    """)
+
+
+class FakeGoogle:
+    """A pretend Google for offline tests: same answers, nothing leaves the computer."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.calendars, self.events, self.sent, self.revoked, self.n = {}, {}, [], [], 0
+
+    def handle(self, method, url, token, form, body):
+        self.n += 1
+        path = url.split("googleapis.com", 1)[-1]
+        if path == "/token":
+            if form.get("grant_type") == "authorization_code":
+                return {"access_token": "fake-access", "refresh_token": f"fake-refresh-{form['code']}", "expires_in": 3600}
+            return {"access_token": "fake-access", "expires_in": 3600}
+        if path.startswith("/revoke"):
+            self.revoked.append(form.get("token"))
+            return {}
+        if path.endswith("/messages/send"):
+            self.sent.append(body["raw"])
+            return {"id": f"msg-{self.n}"}
+        if path == "/calendar/v3/calendars" and method == "POST":
+            cid = f"fitplan-{self.n}@group.calendar.google.com"
+            self.calendars[cid] = body
+            return {"id": cid, **body}
+        m = re.match(r"/calendar/v3/calendars/([^/]+)(/events(?:/([^/?]+))?)?", path)
+        cid = urllib.parse.unquote(m.group(1))
+        if not m.group(2):
+            self.calendars.pop(cid, None)
+            return {}
+        if method == "POST":
+            eid = f"ev{self.n}"
+            self.events[eid] = {**body, "calendar": cid}
+            return {"id": eid}
+        eid = m.group(3)
+        if method == "DELETE":
+            self.events.pop(eid, None)
+            return {}
+        self.events[eid] = {**self.events.get(eid, {}), **body}
+        return {"id": eid}
+
+
+FAKE_GOOGLE = FakeGoogle()
+
+
+def google_link(uid):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM google_links WHERE user_id=?", (uid,)).fetchone()
+    return dict(row) if row else None
+
+
+def google_signin_url(uid, redirect_uri, kind="calendar"):
+    """Start Google's sign-in. The random state is saved and checked when Google sends the member back."""
+    state = secrets.token_urlsafe(24)
+    with db() as conn:
+        conn.execute("DELETE FROM oauth_states WHERE created_at < ?",
+                     ((datetime.now() - timedelta(hours=1)).isoformat(timespec="seconds"),))
+        conn.execute("INSERT INTO oauth_states VALUES (?,?,?,?,?,NULL)",
+                     (state, uid, kind, redirect_uri, datetime.now().isoformat(timespec="seconds")))
+    params = {"client_id": GOOGLE_CLIENT_ID or "fake-client", "redirect_uri": redirect_uri, "response_type": "code",
+              "scope": GMAIL_SCOPE if kind == "sender" else CAL_SCOPE, "access_type": "offline",
+              "prompt": "consent", "state": state}
+    if GOOGLE_FAKE:
+        return redirect_uri.rsplit("/google/", 1)[0] + "/google/fake-consent?" + urllib.parse.urlencode(params)
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
+
+
+def google_callback(code, state, error=""):
+    """Google sends the member back here. Returns (ok, message, kind, extra)."""
+    with db() as conn:
+        row = conn.execute("SELECT * FROM oauth_states WHERE state=?", (state or "",)).fetchone()
+        if not row or row["used_at"]:
+            return False, "This sign-in link is not valid any more. Go back to FitPlan and try again.", "", ""
+        if row["created_at"] < (datetime.now() - timedelta(minutes=15)).isoformat(timespec="seconds"):
+            return False, "This sign-in took too long. Go back to FitPlan and try again.", "", ""
+        conn.execute("UPDATE oauth_states SET used_at=? WHERE state=?", (datetime.now().isoformat(timespec="seconds"), state))
+    if error or not code:
+        return False, "Google sign-in was cancelled. Nothing was connected.", row["kind"], ""
+    try:
+        tok = google_call("POST", "https://oauth2.googleapis.com/token",
+                          form={"code": code, "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
+                                "redirect_uri": row["redirect_uri"], "grant_type": "authorization_code"})
+    except Exception as e:
+        print(f"  [google] sign-in failed: {str(e)[:200]}")
+        return False, "Google didn't accept the sign-in. Please try again.", row["kind"], ""
+    if not tok.get("refresh_token"):
+        return False, "Google didn't send a long-lasting key. Remove FitPlan at myaccount.google.com/permissions and try again.", row["kind"], ""
+    if row["kind"] == "sender":
+        print("  [google] Gmail sender key created (shown once on the setup page)")
+        return True, "Gmail sender connected.", "sender", tok["refresh_token"]
+    uid = row["user_id"]
+    with db() as conn:
+        conn.execute("INSERT OR REPLACE INTO google_links (user_id, refresh_token, connected_at) VALUES (?,?,?)",
+                     (uid, tok["refresh_token"], datetime.now().isoformat(timespec="seconds")))
+    print(f"  [calendar] {uid} connected Google Calendar")
+    ok, msg = calendar_sync(uid)
+    return True, "Google Calendar connected. " + msg, "calendar", uid
+
+
+def fitplan_calendar(uid, access):
+    """The member's 'FitPlan workouts' calendar, made the first time."""
+    link = google_link(uid)
+    if link.get("calendar_id"):
+        return link["calendar_id"]
+    tz = (get_profile(uid) or {}).get("timezone") or DEFAULT_TZ
+    cal = google_call("POST", f"{CAL_API}/calendars", token=access,
+                      body={"summary": "FitPlan workouts", "description": "Made by FitPlan. Your saved training plans.",
+                            "timeZone": tz})
+    with db() as conn:
+        conn.execute("UPDATE google_links SET calendar_id=? WHERE user_id=?", (cal["id"], uid))
+    print(f"  [calendar] created calendar \"FitPlan workouts\" for {uid}")
+    return cal["id"]
+
+
+def plan_events(uid, plan):
+    """One Google Calendar event per workout day of a saved plan (days already past are skipped)."""
+    prof = get_profile(uid) or {}
+    tz, at = prof.get("timezone") or DEFAULT_TZ, prof.get("workout_time") or DEFAULT_TIME
+    minutes = int(prof.get("session_minutes") or 60)
+    today = datetime.now(ZoneInfo(tz)).date().isoformat()
+    out = []
+    for i, d in enumerate(plan["days"]):
+        if d["rest"] or d["date"] < today:
+            continue
+        start = datetime.fromisoformat(f"{d['date']}T{at}:00")
+        lines = [it["label"] for it in d["items"]]
+        out.append((i, {"summary": f"FitPlan: {d['session']}",
+                        "description": "\n".join(lines) + "\n\nTick it off in FitPlan > My calendar" +
+                                       (f": {APP_URL}" if APP_URL else "."),
+                        "start": {"dateTime": start.isoformat(), "timeZone": tz},
+                        "end": {"dateTime": (start + timedelta(minutes=minutes)).isoformat(), "timeZone": tz},
+                        "reminders": {"useDefault": False, "overrides": [{"method": "popup", "minutes": 30}]},
+                        "colorId": "9"}))
+    return out
+
+
+def calendar_sync(uid):
+    """Put every saved plan for this week or later in Google Calendar. Newer plans replace older ones
+    for the same week. Returns (ok, message)."""
+    link = google_link(uid)
+    if not link:
+        return False, "Google Calendar isn't connected."
+    try:
+        access = google_access_token(link["refresh_token"])
+        cid = fitplan_calendar(uid, access)
+        today = date.today().isoformat()
+        newest = {}
+        for p_ in list_plans(uid):                          # newest first
+            if p_["week_end"] >= today and p_["week_start"] not in newest:
+                newest[p_["week_start"]] = p_
+        keep = {p_["plan_id"] for p_ in newest.values()}
+        with db() as conn:
+            old = conn.execute("SELECT * FROM google_events WHERE user_id=?", (uid,)).fetchall()
+        added = moved = removed = 0
+        for r in old:                                       # events of replaced plans come out
+            if r["plan_id"] not in keep:
+                try:
+                    google_call("DELETE", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events/{r['event_id']}", token=access)
+                except RuntimeError:
+                    pass                                    # already deleted in Google
+                removed += 1
+                with db() as conn:
+                    conn.execute("DELETE FROM google_events WHERE user_id=? AND plan_id=? AND day_idx=?",
+                                 (uid, r["plan_id"], r["day_idx"]))
+        have = {(r["plan_id"], r["day_idx"]): r["event_id"] for r in old if r["plan_id"] in keep}
+        for p_ in newest.values():
+            for i, ev in plan_events(uid, p_):
+                eid = have.get((p_["plan_id"], i))
+                if eid:
+                    google_call("PATCH", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events/{eid}", token=access, body=ev)
+                    moved += 1
+                else:
+                    eid = google_call("POST", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events", token=access, body=ev)["id"]
+                    added += 1
+                    with db() as conn:
+                        conn.execute("INSERT OR REPLACE INTO google_events VALUES (?,?,?,?,?)",
+                                     (uid, p_["plan_id"], p_["week_start"], i, eid))
+        now = datetime.now().isoformat(timespec="seconds")
+        with db() as conn:
+            conn.execute("UPDATE google_links SET last_sync=?, last_error=NULL WHERE user_id=?", (now, uid))
+        print(f"  [calendar] synced {uid}: {added} added, {moved} updated, {removed} removed")
+        n = added + moved
+        return True, (f"{n} workout{'s' if n != 1 else ''} in your Google Calendar, each with a reminder 30 minutes before."
+                      if n else "No upcoming workouts to add yet. Save a plan and it appears there.")
+    except Exception as e:
+        with db() as conn:
+            conn.execute("UPDATE google_links SET last_error=? WHERE user_id=?", (str(e)[:200], uid))
+        print(f"  [calendar] sync failed for {uid}: {str(e)[:200]}")
+        return False, "Google Calendar didn't answer. Try 'Sync now' in a minute, or disconnect and connect again."
+
+
+def calendar_sync_later(uid):
+    """After a plan is saved: sync in the background so the member never waits for Google."""
+    if google_link(uid):
+        threading.Thread(target=calendar_sync, args=(uid,), daemon=True).start()
+
+
+def calendar_disconnect(uid):
+    """Delete the FitPlan calendar from the member's Google account and revoke FitPlan's access."""
+    link = google_link(uid)
+    if not link:
+        return True, "Google Calendar was not connected."
+    try:
+        access = google_access_token(link["refresh_token"])
+        if link.get("calendar_id"):
+            google_call("DELETE", f"{CAL_API}/calendars/{urllib.parse.quote(link['calendar_id'])}", token=access)
+        google_call("POST", "https://oauth2.googleapis.com/revoke", form={"token": link["refresh_token"]})
+    except Exception as e:
+        print(f"  [calendar] disconnect: Google said {str(e)[:120]} (the link is removed here anyway)")
+    with db() as conn:
+        conn.execute("DELETE FROM google_links WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM google_events WHERE user_id=?", (uid,))
+    print(f"  [calendar] {uid} disconnected Google Calendar")
+    return True, "Disconnected. The FitPlan workouts calendar was removed from your Google Calendar."
+
+
+# ---------------- the web addresses Google sends people back to ----------------
+def done_page(title, text, ok=True, extra=""):
+    col = "#16A34A" if ok else "#DC2626"
+    return ("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
+            f"<title>FitPlan</title></head><body style='margin:0;background:#F7F9FC;font-family:Inter,Arial,sans-serif;"
+            "color:#0F172A'><div style='max-width:520px;margin:60px auto;background:#fff;border:1px solid #E2E8F0;"
+            f"border-radius:16px;padding:28px'><div style='font-size:20px;font-weight:800;color:#2563EB'>FitPlan</div>"
+            f"<div style='font-size:24px;font-weight:800;margin:14px 0 8px;color:{col}'>{html.escape(title)}</div>"
+            f"<div style='font-size:15px;line-height:1.5'>{html.escape(text)}</div>{extra}"
+            "<p style='color:#5B6B82;font-size:14px;margin-top:18px'>You can close this tab and go back to FitPlan.</p>"
+            "</div><script>setTimeout(function(){try{if(window.opener){window.close()}}catch(e){}},2500)</script></body></html>")
+
+
+def add_google_routes(server):
+    """Add /google/callback (and the setup and test pages) to the running web server."""
+    from fastapi.responses import HTMLResponse, RedirectResponse
+    from fastapi import Request
+
+    async def callback(request: Request, code: str = "", state: str = "", error: str = ""):
+        ok, msg, kind, extra = await asyncio.to_thread(google_callback, code, state, error)
+        if kind == "sender" and ok:
+            box_ = ("<p style='font-size:14px'>Copy this key into Render &gt; Environment as <b>GMAIL_REFRESH_TOKEN</b>, "
+                    "then remove FITPLAN_SETUP_KEY. It is shown only this once.</p><textarea readonly style='width:100%;"
+                    f"height:90px;font-family:monospace'>{html.escape(extra)}</textarea>")
+            return HTMLResponse(done_page("Gmail sender connected", "FitPlan can now send emails from this Gmail.", True, box_))
+        return HTMLResponse(done_page("Connected" if ok else "Not connected", msg, ok))
+
+    async def sender(request: Request, key: str = ""):
+        if not SETUP_KEY or not secrets.compare_digest(key, SETUP_KEY):
+            return HTMLResponse(done_page("Not available", "This setup page is switched off.", False), status_code=404)
+        return RedirectResponse(google_signin_url("setup", base_url(request) + "/google/callback", "sender"))
+
+    async def fake_consent(request: Request):
+        q = dict(request.query_params)
+        go = q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": "test-" + secrets.token_hex(3), "state": q["state"]})
+        no = q["redirect_uri"] + "?" + urllib.parse.urlencode({"error": "access_denied", "state": q["state"]})
+        what = ("Send email on your behalf" if q.get("scope") == GMAIL_SCOPE else
+                "Make its own calendar, and add, change and delete events only in that calendar")
+        return HTMLResponse("<!doctype html><html><body style='font-family:Arial;background:#F1F5F9'><div style='max-width:460px;"
+                            "margin:60px auto;background:#fff;border-radius:12px;padding:26px'><div style='color:#5B6B82'>"
+                            "TEST MODE - pretend Google sign-in</div><h2>FitPlan wants to access your Google Account</h2>"
+                            f"<ul><li>{what}</li></ul><a id='deny' href='{html.escape(no)}'>Cancel</a> &nbsp; "
+                            f"<a id='allow' href='{html.escape(go)}' style='background:#2563EB;color:#fff;padding:10px 18px;"
+                            "border-radius:8px;text-decoration:none'>Allow</a></div></body></html>")
+
+    routes = [("/google/callback", callback), ("/google/sender", sender)] + ([("/google/fake-consent", fake_consent)] if GOOGLE_FAKE else [])
+    for path, fn in routes:
+        server.add_api_route(path, fn, methods=["GET"])
+        server.router.routes.insert(0, server.router.routes.pop())     # before the app's own catch-all pages
+
+
+import asyncio
+print("Google Calendar:", "test mode (pretend Google)" if GOOGLE_FAKE else
+      "ready" if CAL_READY else "off (add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to turn it on)")
 
 
 # ==========================================================================
@@ -1690,7 +2153,9 @@ def save_plan(state: PlanState) -> PlanState:
     rec = make_plan_record(state["plan"])                    # the 7 dated days the member checks off later
     gateway.private_put(("member", state["session_user"]), state["athlete_id"], "plans", rec["plan_id"], rec)
     print(f"  [save_plan] plan {rec['plan_id']} for the week of {rec['week_start']} saved to My calendar")
-    print(f"  [save_plan] SIMULATION: plan written to {state['athlete_id']}'s calendar")
+    if google_link(state["athlete_id"]):
+        print(f"  [save_plan] Google Calendar connected: adding the workouts there in the background")
+        calendar_sync_later(state["athlete_id"])
     return {"status": "saved"}
 
 
@@ -2014,6 +2479,14 @@ def plan_work(state):
     return steps or ["acknowledge"], why or "matches the request", by
 
 
+def team_log(state, event, details):
+    """Saves one Coordinator decision in the audit log, so the Team log on My data survives a restart."""
+    store.put(("audit", "log"), f"{time.time_ns()}",
+              {"time": datetime.now().isoformat(timespec="seconds"), "role": "coordinator",
+               "acting_for": state["athlete_id"], "action": event, "target": details, "allowed": True,
+               "note": (state.get("request") or "")[:80]})
+
+
 def coordinator(state: PlanState) -> PlanState:
     log = list(state.get("coordinator_log") or [])
     order, last, upd = state.get("work_order"), state.get("last_step") or "", {}
@@ -2021,6 +2494,7 @@ def coordinator(state: PlanState) -> PlanState:
         order, why, by = plan_work(state)
         print(f"  [coordinator] assigns: {' -> '.join(AGENTS[x] for x in order)}  ({by}: {why})")
         log.append({"event": "assign", "steps": order, "why": why, "by": by})
+        team_log(state, "Assigned", f"{' -> '.join(AGENTS[x] for x in order)} (why: {why})")
     else:                                                    # an agent reported back
         rep_ = state.get("progress_report") or {}
         note = {"progress_analyst": f"Progress Checker reported back with a ProgressReport ({len(rep_.get('findings', []))} findings)",
@@ -2031,6 +2505,7 @@ def coordinator(state: PlanState) -> PlanState:
                 "revise": "Member asked for changes: only the Plan Coach reworks the plan, with the same ProgressReport"}.get(last, f"{last} finished")
         print(f"  [coordinator] {note}")
         log.append({"event": "report_back", "from": last, "note": note})
+        team_log(state, "Report back", note)
         if last == "revise":
             order = ["planner"] + list(order)
     if order:
@@ -2150,7 +2625,7 @@ def remove_test_members():
     """Delete every trace of the test members: accounts, memory, library records, log rows, conversations."""
     ids = TEST_IDS + ["test-member-C"]
     with db() as conn:
-        for t in ["password_resets", "profiles", "users"]:
+        for t in ["password_resets", "email_codes", "google_links", "google_events", "oauth_states", "profiles", "users"]:
             conn.execute(f"DELETE FROM {t} WHERE user_id LIKE 'test-member-%'")
         conn.execute("DELETE FROM emails WHERE to_email LIKE '%@fitplan.test'")
     for uid in ids:
@@ -2434,6 +2909,19 @@ DASH_CSS = """
 .dots i {display:inline-block; width:6px; height:6px; border-radius:50%; background:#2563EB; margin-left:3px; animation:fp-blink 1.2s infinite}
 .dots i:nth-child(2){animation-delay:.2s} .dots i:nth-child(3){animation-delay:.4s}
 .hand {flex:0 1 140px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; font-size:13px; font-weight:700; text-align:center}
+.team2.three .acard {flex:1 1 230px; min-width:0} .team2.three .hand {flex:0 0 64px; font-size:12px}
+.acard.skip {opacity:.5} .st.skip {background:#F1F5F9; color:#475569}
+.jobtag {font-size:12.5px; font-weight:700; color:#1E3A8A} .jobtag.off {color:#8A97AB}
+.cobar {display:flex; align-items:center; gap:14px; flex-wrap:wrap; background:#EEF2FF; border:1px solid #C7D2FE;
+        border-left:6px solid #1E3A8A; border-radius:14px; padding:14px 18px; margin-bottom:12px}
+.cobar .coic {width:40px; height:40px; border-radius:50%; background:#1E3A8A; color:#fff; display:flex; align-items:center;
+              justify-content:center; flex-shrink:0}
+.cobar.work .coic {animation:fp-pulse 1.4s infinite}
+.cobar .cotx {flex:1 1 420px; min-width:0; font-size:15px} .cobar .cotx span {color:#334155}
+.cobar .cowhy {font-size:13.5px; color:#475569; font-style:italic; margin-top:2px}
+.cobar .dots i {background:#1E3A8A}
+.cost {font-size:13px; font-weight:700; border-radius:999px; padding:5px 10px; background:#fff; color:#475569}
+.cost.working {background:#1E3A8A; color:#fff} .cost.done {background:#DCFCE7; color:#166534}
 .panel {background:#fff; border:1px solid #E2E8F0; border-radius:16px; padding:18px 20px}
 .panel h3 {margin:0 0 10px; font-size:18px}
 .feed {list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:11px}
@@ -2487,24 +2975,53 @@ def greet_html(uid):
 
 
 def team_html(checker="ready", coach="ready", checker_now="Waiting for your request",
-              coach_now="Waiting for your request", handed=False):
-    lab = {"ready": "Ready", "working": "Working", "done": "Done", "waiting": "Waiting"}
+              coach_now="Waiting for your request", handed=False, co=None, order=None, qa=None):
+    """The AI team: the Coordinator bar on top, then the agent cards it assigned (Option 1 design)."""
+    lab = {"ready": "Ready", "working": "Working", "done": "Done", "waiting": "Waiting", "skip": "Not needed"}
     dots = "<span class='dots'><i></i><i></i><i></i></span>"
+    jobs = [x for x in (order or []) if x in ("coach_answer", "progress_analyst", "starter_setup", "planner")]
 
-    def card(state, name, role, now, icon, bg, fg):
-        return (f"<div class='acard {'work' if state == 'working' else ''}'><div class='head'>"
+    def tag(keys):
+        if order is None:
+            return "", False
+        n = next((jobs.index(k) for k in keys if k in jobs), -1)
+        if n < 0:
+            return "<div class='jobtag off'>Not needed for this request</div>", True
+        return f"<div class='jobtag'>Job {n + 1} of {len(jobs)} &middot; assigned by Coordinator</div>", False
+
+    def card(state, name, role, now, icon, bg, fg, keys):
+        t, skip = tag(keys)
+        if skip and state in ("ready", "waiting"):
+            state, now = "skip", "Not needed this time"
+        return (f"<div class='acard {'work' if state == 'working' else ''} {'skip' if state == 'skip' else ''}'><div class='head'>"
                 f"<div class='ic' style='background:{bg};color:{fg}'>{icon}</div>"
                 f"<div><div class='nm'>{name}</div><div class='rl'>{role}</div></div>"
                 f"<span class='st {state}'>{lab[state]}</span></div>"
-                f"<div class='now' role='status'>{esc(now)}{dots if state == 'working' else ''}</div></div>")
-    arrow = "#2563EB" if handed else "#CBD5E1"
-    return ("<div class='team2'>" +
-            card(checker, "Progress Checker", "Looks at how your training went", checker_now, "&#8599;", "#F0FDFA", "#0D9488") +
-            f"<div class='hand' style='color:{arrow}'><svg width='44' height='24' viewBox='0 0 44 24' fill='none' "
-            f"stroke='{arrow}' stroke-width='2.4' stroke-linecap='round' aria-hidden='true'><path d='M2 12h38M30 3l10 9-10 9'/></svg>"
-            f"{'Report handed over' if handed else 'Hand-off'}</div>" +
-            card(coach, "Plan Coach", "Turns the report into your week", coach_now, "&#9638;", "#EFF6FF", "#2563EB") +
-            "</div>")
+                f"<div class='now' role='status'>{esc(now)}{dots if state == 'working' else ''}</div>{t}</div>")
+
+    def arrow(on, words=""):
+        c = "#2563EB" if on else "#CBD5E1"
+        return (f"<div class='hand' style='color:{c}'><svg width='44' height='24' viewBox='0 0 44 24' fill='none' "
+                f"stroke='{c}' stroke-width='2.4' stroke-linecap='round' aria-hidden='true'><path d='M2 12h38M30 3l10 9-10 9'/></svg>"
+                f"{words}</div>")
+    co_state, co_now, co_why = co or ("ready", "Waiting for your message", "")
+    co_lab = {"ready": "Ready", "working": "Deciding", "watching": "Watching", "done": "Done"}[co_state]
+    bar = (f"<div class='cobar {'work' if co_state == 'working' else ''}'><div class='coic'>"
+           "<svg width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.2' "
+           "stroke-linecap='round' aria-hidden='true'><circle cx='12' cy='5' r='2.5'/><circle cx='5' cy='19' r='2.5'/>"
+           "<circle cx='19' cy='19' r='2.5'/><path d='M12 7.5v4M12 11.5l-5.5 5M12 11.5l5.5 5'/></svg></div>"
+           f"<div class='cotx'><div><b>Coordinator</b> <span>&middot; {esc(co_now)}</span>{dots if co_state == 'working' else ''}</div>"
+           + (f"<div class='cowhy'>Why: {esc(co_why)}</div>" if co_why else "") +
+           f"</div><span class='cost {co_state}'>{co_lab}</span></div>")
+    cards = ""
+    if qa:
+        cards += card(qa[0], "Coach", "Answers food and training questions", qa[1], "?", "#FFF7ED", "#C2410C", ["coach_answer"])
+        cards += arrow(qa[0] == "done")
+    cards += card(checker, "Progress Checker", "Looks at how your training went", checker_now, "&#8599;", "#F0FDFA", "#0D9488",
+                  ["progress_analyst", "starter_setup"])
+    cards += arrow(handed, "Report handed over" if handed else "Hand-off")
+    cards += card(coach, "Plan Coach", "Turns the report into your week", coach_now, "&#9638;", "#EFF6FF", "#2563EB", ["planner"])
+    return f"{bar}<div class='team2 {'three' if qa else ''}'>{cards}</div>"
 
 
 def feed_html(feed, tech):
@@ -2788,7 +3305,7 @@ def rights_html():
 
 def audit_frame(uid, n=12):
     items = sorted(store.search(("audit", "log"), limit=1000), key=lambda i: i.key, reverse=True)
-    rows = [i.value for i in items if i.value["acting_for"] in (uid, "system")][:n]
+    rows = [i.value for i in items if i.value["acting_for"] in (uid, "system") and i.value["role"] != "coordinator"][:n]
     words = {"member": "You", "progress_analyst": "Progress Checker", "planner": "Plan Coach"}
     return pd.DataFrame([[r["time"][11:], words.get(r["role"], r["role"]), r["action"], r["target"],
                           "Allowed" if r["allowed"] else "Refused"] for r in rows] or [["", "", "", "", ""]],
@@ -2813,7 +3330,15 @@ def files_html(tech=False):
 
 
 DATA_TABLES = ["My account", "My profile", "My private memory", "Community library", "My conversations",
-               "Access log", "My workouts", "My check-ins"]
+               "Access log", "Team log", "My workouts", "My check-ins"]
+
+
+def team_log_frame(uid, n=30):
+    """Every Coordinator decision for this member (newest first), read from the saved audit log."""
+    items = sorted(store.search(("audit", "log"), limit=5000), key=lambda i: i.key, reverse=True)
+    rows = [i.value for i in items if i.value["acting_for"] == uid and i.value["role"] == "coordinator"][:n]
+    return pd.DataFrame([[r["time"].replace("T", " "), r["action"], r["target"], r.get("note", "")] for r in rows]
+                        or [["", "(no decisions yet)", "", ""]], columns=["Time", "Decision", "Details", "Your message"])
 
 
 def data_table(uid, which):
@@ -2821,8 +3346,13 @@ def data_table(uid, which):
     me = ("member", uid)
     if which == "My account":
         u = get_user(uid) or {}
-        df = pd.DataFrame([[u.get("user_id"), u.get("username"), u.get("email"), "scrambled · cannot be read back", u.get("created_at")]],
-                          columns=["Member ID", "Username", "Email", "Password", "Joined"])
+        g = google_link(uid)
+        df = pd.DataFrame([[u.get("user_id"), u.get("username"), u.get("email"),
+                            f"Yes, {u['verified_at'][:16].replace('T', ' ')}" if u.get("email_verified") and u.get("verified_at")
+                            else ("Yes" if u.get("email_verified") else "Not yet"),
+                            "scrambled · cannot be read back",
+                            f"Connected {g['connected_at'][:10]}" if g else "Not connected", u.get("created_at")]],
+                          columns=["Member ID", "Username", "Email", "Email verified", "Password", "Google Calendar", "Joined"])
         tech = "fitplan_users.db → SELECT user_id, username, email, created_at FROM users WHERE user_id = ?\npassword: PBKDF2-SHA256, 200,000 rounds, random salt"
     elif which == "My profile":
         p = get_profile(uid) or {}
@@ -2855,6 +3385,9 @@ def data_table(uid, which):
     elif which == "Access log":
         df = audit_frame(uid, 20)
         tech = 'fitplan_memory.db → namespace ("audit", "log"), written by MemoryGateway.log()'
+    elif which == "Team log":
+        df = team_log_frame(uid)
+        tech = 'fitplan_memory.db → namespace ("audit", "log"), rows with role = "coordinator", written by team_log() in Cell 15c'
     elif which == "My workouts":
         log = pd.read_csv(LOG_PATH)
         df = log[log["athlete_id"] == uid].tail(12)[["date", "exercise", "set_no", "reps", "weight_kg", "rpe"]]
@@ -3061,6 +3594,11 @@ def has_history(uid):
 
 
 PAGE_CSS += """
+.gbar {display:flex; align-items:center; gap:14px; flex-wrap:wrap; background:#fff; border:1px solid #E2E8F0;
+       border-radius:16px; padding:14px 18px !important; margin:6px 0 4px}
+.gbar.on {border:2px solid #16A34A}
+.gic {width:46px; height:46px; border-radius:12px; display:flex; align-items:center; justify-content:center; flex-shrink:0}
+.gt {font-weight:800; font-size:16px} .gs {font-size:14px; color:#5B6B82; line-height:1.45}
 .week {display:grid; grid-template-columns:repeat(7, minmax(0,1fr)); gap:8px}
 .wday {background:#fff; border:1px solid #E2E8F0; border-radius:12px; padding:10px; min-height:110px}
 .wd {font-weight:800} .wdate {color:#5B6B82; font-size:13px} .wsess {font-size:13px; margin-top:6px; font-weight:600}
@@ -3171,6 +3709,20 @@ with gr.Blocks(title="FitPlan") as demo:
                 fp_paste_btn = gr.Button("Use this link")
             fp_back = gr.Button("Back to sign in", size="sm")
 
+    # ---------- Check your Gmail: the 6-digit code ----------
+    pending = gr.State(None)
+    with gr.Row(visible=False, equal_height=True) as verify_view:
+        with gr.Column(scale=1, elem_classes="brand"):
+            gr.HTML(BRAND)
+        with gr.Column(scale=1, elem_classes="formcol"):
+            vf_head = gr.HTML("")
+            vf_code = gr.Textbox(label="6-digit code", placeholder="e.g. 482913", max_length=6, elem_id="vf_code")
+            vf_msg = gr.HTML("")
+            vf_btn = gr.Button("Verify my email", variant="primary", elem_classes="big")
+            gr.HTML("<div class='tip'>Tip: press <b>Enter</b> to verify</div>")
+            vf_resend = gr.Button("Didn't get it? Send a new code", size="sm", elem_classes="linkbtn")
+            vf_back = gr.Button("Back to sign in", size="sm")
+
     # ---------- Choose a new password (opened from the email link) ----------
     reset_token = gr.State("")
     with gr.Row(visible=False, equal_height=True) as reset_view:
@@ -3222,6 +3774,10 @@ with gr.Blocks(title="FitPlan") as demo:
             p_pref = gr.Textbox(label="Exercises you'd like to avoid or prefer (optional)", placeholder="e.g. No back squats, I prefer the hack squat")
             p_watch = gr.Radio(["Yes", "No"], label="Do you wear a fitness watch?", value="No", elem_classes="choice",
                                info="With a watch, your coach also uses heart rate to judge how rested you are.")
+            with gr.Row():
+                p_time = gr.Dropdown([(time_label(t), t) for t in WORKOUT_TIMES], value=DEFAULT_TIME, label="Usual workout time",
+                                     info="Used for your Google Calendar events and reminders.")
+                p_tz = gr.Dropdown(TIMEZONES, value=DEFAULT_TZ, label="Time zone")
             with gr.Row():
                 p_back2 = gr.Button("Back", elem_classes="big", scale=0, min_width=120)
                 gr.HTML("<div class='tip' style='text-align:right;padding-top:14px'>Press Enter to continue</div>")
@@ -3292,6 +3848,13 @@ with gr.Blocks(title="FitPlan") as demo:
     with gr.Column(visible=False) as cal_view:
         gr.HTML("<div class='h2'>My calendar</div><div class='sub'>Your saved plans. Pick a day, tick what you did, and save "
                 "your day. FitPlan works out your rest score, and your Progress Checker can suggest sharing the workout.</div>")
+        with gr.Row(equal_height=True):
+            cal_gbar = gr.HTML("")
+            cal_g_connect = gr.Button("Connect Google Calendar", variant="primary", scale=0, min_width=240, visible=False)
+            cal_g_sync = gr.Button("Sync now", scale=0, min_width=120, visible=False)
+            cal_g_off = gr.Button("Disconnect", scale=0, min_width=130, visible=False)
+        cal_g_url = gr.Textbox(visible=False)
+        cal_timer = gr.Timer(3, active=False)
         cal_plan = gr.Dropdown([], label="Saved plan", interactive=True)
         cal_week = gr.HTML("")
         cal_day = gr.Radio([], label="Pick a day", elem_classes="choice")
@@ -3409,7 +3972,7 @@ with gr.Blocks(title="FitPlan") as demo:
         r_table = gr.HTML("")
         r_tech = gr.Textbox(label="Behind the scenes", lines=6, interactive=False)
 
-    VIEW_COLS = {"signin": signin_view, "signup": signup_view, "forgot": forgot_view, "reset": reset_view, "profile": profile_view, "saved": saved_view, "home": home_view,
+    VIEW_COLS = {"signin": signin_view, "signup": signup_view, "forgot": forgot_view, "reset": reset_view, "verify": verify_view, "profile": profile_view, "saved": saved_view, "home": home_view,
                  "community": comm_view, "privacy": priv_view, "data": data_view, "restart": restart_view,
                  "calendar": cal_view, "progress": prog_view}
     NAV = {"home": nav_dash, "calendar": nav_cal, "progress": nav_prog, "community": nav_comm, "privacy": nav_priv,
@@ -3437,7 +4000,8 @@ with gr.Blocks(title="FitPlan") as demo:
                 p_level: p.get("experience_level"), p_days: days, p_min: p.get("session_minutes") or 60,
                 p_eq: p.get("equipment") or "Full gym", p_split: p.get("split") or "Let the coach decide",
                 p_pref: p.get("exercise_preferences") or "", p_watch: "Yes" if p.get("has_watch") else "No",
-                p_consent: bool(p.get("consent_llm")), p_share: bool(p.get("share_suggestions", 1))}
+                p_consent: bool(p.get("consent_llm")), p_share: bool(p.get("share_suggestions", 1)),
+                p_time: p.get("workout_time") or DEFAULT_TIME, p_tz: p.get("timezone") or DEFAULT_TZ}
 
     def home_page(uid):
         return greet_html(uid)
@@ -3445,12 +4009,14 @@ with gr.Blocks(title="FitPlan") as demo:
     def fresh_dash():
         return {"feed": [], "trace": "", "report": {}, "plan": "", "status": "", "share": None, "reply": "",
                 "feedback": "", "checker": ("ready", "Waiting for your request"),
-                "coach": ("ready", "Waiting for your request"), "handed": False}
+                "coach": ("ready", "Waiting for your request"), "handed": False,
+                "co": ("ready", "Waiting for your message", ""), "order": None, "qa": None}
 
     def render(d, uid, show_tech):
         paused_plan = d.get("status") == "pending" and d.get("plan")
         reply = gr.update(value=d.get("reply") or "", visible=bool(d.get("reply")))
-        return {team: team_html(d["checker"][0], d["coach"][0], d["checker"][1], d["coach"][1], d["handed"]),
+        return {team: team_html(d["checker"][0], d["coach"][0], d["checker"][1], d["coach"][1], d["handed"],
+                                d.get("co"), d.get("order"), d.get("qa")),
                 feed_box: feed_html(d["feed"], show_tech), report_box: report_html(d["report"]),
                 plan_box: plan_html(d["plan"], d["status"], d.get("feedback", "")), reply_box: reply,
                 decide_row: gr.update(visible=bool(paused_plan)), changes_row: gr.update(visible=False),
@@ -3488,7 +4054,14 @@ with gr.Blocks(title="FitPlan") as demo:
                 if chunk["type"] != "task":
                     continue
                 name = chunk["payload"].get("name")
-                if name == "progress_analyst":
+                if name == "coordinator":
+                    first = d.get("order") is None
+                    d["co"] = ("working", "Reading your message and deciding who does what" if first
+                               else "Checking the work that just came back", d["co"][2])
+                elif name == "coach_answer":
+                    d["qa"] = ("working", "Answering your question")
+                    add(d, "Coach is answering your question", "Coach", "now", "task started: coach_answer")
+                elif name == "progress_analyst":
                     d["checker"] = ("working", "Reading your workouts, rest score and every lift")
                     d["coach"] = ("waiting", "Waiting for the progress report")
                     add(d, "Progress Checker is reviewing your last 4 weeks", "Progress Checker", "now", "task started: progress_analyst")
@@ -3532,6 +4105,11 @@ with gr.Blocks(title="FitPlan") as demo:
                     lg, nxt = upd.get("coordinator_log") or [], upd.get("next_step")
                     ev = next((e for e in reversed(lg) if e["event"] in ("assign", "report_back")), None)
                     if ev and ev["event"] == "assign":
+                        d["order"] = list(ev["steps"])
+                        if "coach_answer" in ev["steps"]:
+                            d["qa"] = ("waiting", "Waiting for the Coordinator")
+                        d["co"] = ("watching", "Sending this to the " + ", then the ".join(AGENTS.get(x, x) for x in ev["steps"]),
+                                   ev["why"])
                         add(d, "Coordinator assigned the work: " + ", then ".join(AGENTS.get(x, x) for x in ev["steps"]),
                             "Coordinator", "done", f"[coordinator] {ev['by']}: {ev['why']}")
                     elif ev:
@@ -3542,6 +4120,11 @@ with gr.Blocks(title="FitPlan") as demo:
                         add(d, "Coordinator handed the progress report to the Plan Coach", "Hand-off", "done",
                             f"[handoff] coordinator: progress_analyst -> planner : ProgressReport v1 "
                             f"({len(d['report'].get('findings', []))} findings)")
+                    if ev and ev["event"] == "report_back":
+                        d["co"] = ("watching", f"Got the result. Next: {AGENTS.get(nxt, nxt)}", d["co"][2])
+                    if nxt in ("finalize", "human_approval"):
+                        d["co"] = ("done", "All jobs finished. Waiting for your OK" if nxt == "human_approval"
+                                   else "All jobs finished. Result sent to you", d["co"][2])
                     if upd.get("reply"):
                         d["reply"] = upd["reply"]
                     if upd.get("status") == "reviewed":
@@ -3557,15 +4140,18 @@ with gr.Blocks(title="FitPlan") as demo:
                     continue
                 if node in ("safety_response", "acknowledge", "coach_answer"):
                     d["reply"] = upd.get("reply", "")
-                    d["checker"], d["coach"] = ("ready", "Not needed this time"), ("ready", "Not needed this time")
                     if node == "coach_answer":
-                        d["coach"] = ("done", "Answered your question")
+                        d["qa"] = ("done", "Answered your question. Reported back to the Coordinator")
+                    else:
+                        d["checker"], d["coach"] = ("ready", "Not needed this time"), ("ready", "Not needed this time")
                 if node == "starter_setup":
                     d["report"] = upd.get("progress_report") or {}
                 if node == "save_plan":
                     d["status"] = "saved"
                 if node == "not_saved":
                     d["status"] = "not_saved"
+                if node in ("save_plan", "not_saved"):
+                    d["co"] = ("done", "All jobs finished. Your decision is recorded", d["co"][2])
                 if node == "revise":
                     d["coach"] = ("working", "Reworking the plan with your request")
                 if node == "approve_share":
@@ -3625,17 +4211,42 @@ with gr.Blocks(title="FitPlan") as demo:
         return {**show("home"), **render(d, uid, False), top: topbar(uid)}
 
     # --- sign in ---
+    def verify_screen(uid, note=""):
+        u = get_user(uid) or {}
+        return {**show("verify"), pending: uid, vf_code: "", vf_msg: note,
+                vf_head: ("<div class='h2'>Check your Gmail</div><div class='sub'>We sent a 6-digit code to "
+                          f"<b>{esc(u.get('email', ''))}</b>. It works once, for {CODE_MINUTES} minutes. "
+                          "Not there? Check the spam folder.</div>")}
+
+    def send_code_note(uid):
+        ok, m = send_email_code(uid)
+        return box("okbox" if ok else "errbox", esc(m))
+
     def on_signin(u, p):
         ok, msg, uid = login(u, p)
         if not ok:
             return {si_msg: box("errbox", esc(msg))}
+        if needs_email_check(uid):                  # the email isn't confirmed yet: send a code first
+            return {si_msg: "", si_pw: "", **verify_screen(uid, send_code_note(uid))}
+        return enter_app(uid)
+
+    def on_verify(uid, code):
+        if not uid:
+            return {**show("signin"), si_msg: box("errbox", "Please sign in again.")}
+        ok, msg = verify_email_code(uid, code)
+        if not ok:
+            return {vf_msg: box("errbox", esc(msg)), vf_code: ""}
+        return {**enter_app(uid, "Email verified &#10003;. "), pending: None, vf_code: "", vf_msg: ""}
+
+    def enter_app(uid, note=""):
         out = {user: uid, si_msg: "", si_pw: "", top: topbar(uid)}
         if get_profile(uid):
             with contextlib.redirect_stdout(io.StringIO()):
                 sync_profile(uid)
         if get_profile(uid):
             return {**out, **go_dashboard(uid)}
-        return {**out, **show("profile"), **wizard(1), **profile_values(uid), p_msg: ""}
+        return {**out, **show("profile"), **wizard(1), **profile_values(uid),
+                p_msg: box("okbox", note + "Now tell us about your training.") if note else ""}
 
     # --- create account ---
     def on_signup(name, email, pw, pw2, agree):
@@ -3643,6 +4254,8 @@ with gr.Blocks(title="FitPlan") as demo:
         if not ok:
             return {su_msg: box("errbox", esc(msg))}
         email = email.strip().lower()
+        if EMAIL_READY:                             # confirm the email with a 6-digit code
+            return {**verify_screen(uid, send_code_note(uid)), su_msg: "", su_pw: "", su_pw2: "", si_user: email}
         welcome_email(name.strip(), email)
         sent = f" We sent a confirmation email to <b>{esc(email)}</b>." if EMAIL_READY else ""
         return {**show("signin"), su_msg: "", su_pw: "", su_pw2: "", si_pw: "", si_msg: "", si_user: email,
@@ -3701,13 +4314,15 @@ with gr.Blocks(title="FitPlan") as demo:
             return {p_msg: box("errbox", err)}
         return {p_msg: "", **wizard(3), p_summary: summary_html(*summary_args)}
 
-    def on_save(uid, name, dob, sex, units, h, w, goal, level, days, minutes, eq, split, pref, watch, consent, share):
+    def on_save(uid, name, dob, sex, units, h, w, goal, level, days, minutes, eq, split, pref, watch, consent, share,
+                wtime, tz):
         ok, msg = save_profile(uid, name, dob, sex, units, h, w, goal, level, days, minutes, eq, split,
-                               pref, watch, consent, share)
+                               pref, watch, consent, share, wtime, tz)
         if not ok:
             return {p_msg: box("errbox", esc(msg))}
         with contextlib.redirect_stdout(io.StringIO()):
             sync_profile(uid)
+        calendar_sync_later(uid)                 # a new workout time moves the Google Calendar events too
         done = (f"<div class='done'><div class='tick'>&#10003;</div><div class='h2'>Your profile is saved, {esc(name)}</div>"
                 f"<div class='sub'>Your AI team now knows your goal, your {len(days)} training days and your equipment. "
                 f"It was saved to <b>fitplan_users.db</b> in your FitPlan folder.</div></div>")
@@ -3724,6 +4339,8 @@ with gr.Blocks(title="FitPlan") as demo:
 
     # ---------------- wiring ----------------
     ALL = list(VIEW_COLS.values()) + [user, top, si_note, si_user, si_pw, si_msg, su_msg, su_pw, su_pw2,
+                                      pending, vf_head, vf_code, vf_msg, p_time, p_tz,
+                                      cal_gbar, cal_g_connect, cal_g_sync, cal_g_off, cal_g_url, cal_timer,
                                       fp_email, fp_msg, reset_token, rs_head, rs_pw, rs_pw2, rs_msg,
                                       step1, step2, step3, p_steps, p_msg, p_summary, saved_html, home_html,
                                       p_name, p_dob, p_sex, p_units, p_h, p_w, p_goal, p_level, p_days, p_min,
@@ -3742,6 +4359,10 @@ with gr.Blocks(title="FitPlan") as demo:
 
     for ev in [si_btn.click, si_user.submit, si_pw.submit]:
         ev(on_signin, [si_user, si_pw], ALL)
+    for ev in [vf_btn.click, vf_code.submit]:
+        ev(on_verify, [pending, vf_code], ALL)
+    vf_resend.click(lambda uid: {vf_msg: send_code_note(uid) if uid else box("errbox", "Please sign in again.")}, pending, ALL)
+    vf_back.click(lambda: {**show("signin"), pending: None, vf_msg: "", si_note: ""}, None, ALL)
     su_in = [su_name, su_email, su_pw, su_pw2, su_agree]
     for ev in [su_btn.click, su_name.submit, su_email.submit, su_pw.submit, su_pw2.submit]:
         ev(on_signup, su_in, ALL)
@@ -3778,7 +4399,7 @@ with gr.Blocks(title="FitPlan") as demo:
     p_dob.change(on_age, p_dob, p_age)
     p_units.change(on_units, p_units, [p_h, p_w])
     save_in = [user, p_name, p_dob, p_sex, p_units, p_h, p_w, p_goal, p_level, p_days, p_min, p_eq, p_split,
-               p_pref, p_watch, p_consent, p_share]
+               p_pref, p_watch, p_consent, p_share, p_time, p_tz]
     p_save.click(on_save, save_in, ALL)
     edit_profile.click(lambda uid: {**show("profile"), **wizard(1), **profile_values(uid)}, user, ALL)
     go_home.click(go_dashboard, user, ALL)
@@ -3884,7 +4505,37 @@ with gr.Blocks(title="FitPlan") as demo:
     c_my_save.click(community_update_copy, [user, c_my_list, c_my_ex, c_my_notes, c_filter, c_list, c_tech], ALL)
 
     # ----- My calendar -----
+    def google_parts(uid, note=""):
+        """The Google Calendar bar at the top of My calendar."""
+        g = google_link(uid)
+        cal_svg = ("<svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.2' "
+                   "stroke-linecap='round' aria-hidden='true'><rect x='3' y='4' width='18' height='17' rx='2'/>"
+                   "<path d='M8 2v4M16 2v4M3 10h18'/>" + ("<path d='m9 15 2 2 4-4'/>" if g else "") + "</svg>")
+        if not CAL_READY:
+            title, text, cls, icon = ("Google Calendar", "Google Calendar isn't set up on this FitPlan yet "
+                                      "(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET).", "", "background:#F1F5F9;color:#5B6B82")
+        elif g:
+            when = (g.get("last_sync") or g["connected_at"])[:16].replace("T", " at ")
+            title = "Google Calendar connected"
+            text = (f"Last synced {when}. When your plan changes, the events update by themselves. "
+                    f"Workouts start at {time_label((get_profile(uid) or {}).get('workout_time'))} (change it in Profile).")
+            if g.get("last_error"):
+                text += " <b style='color:#B45309'>The last sync didn't work. Try Sync now.</b>"
+            cls, icon = "on", "background:#DCFCE7;color:#166534"
+        else:
+            title, text, cls, icon = ("Put your workouts in Google Calendar", "Each saved workout becomes an event with a "
+                                      "reminder 30 minutes before, in a separate &ldquo;FitPlan workouts&rdquo; calendar. "
+                                      "FitPlan can't see your other calendars.", "", "background:#EFF6FF;color:#2563EB")
+        bar = (f"<div class='gbar {cls}'><div class='gic' style='{icon}'>{cal_svg}</div><div style='flex:1;min-width:0'>"
+               f"<div class='gt'>{title}</div><div class='gs'>{text}</div></div></div>{note}")
+        url = google_signin_url(uid, base_url() + "/google/callback") if (CAL_READY and not g) else ""
+        return {cal_gbar: bar, cal_g_url: url, cal_g_connect: gr.update(visible=bool(CAL_READY and not g)),
+                cal_g_sync: gr.update(visible=bool(g)), cal_g_off: gr.update(visible=bool(g))}
+
     def calendar_page(uid, pid=None, idx=None, note=""):
+        return {**calendar_page_(uid, pid, idx, note), **google_parts(uid)}
+
+    def calendar_page_(uid, pid=None, idx=None, note=""):
         plans = list_plans(uid)
         if not plans:
             return {**show("calendar"), cal_plan: gr.update(choices=[], value=None), cal_week: week_html(None),
@@ -3956,6 +4607,33 @@ with gr.Blocks(title="FitPlan") as demo:
     cal_sh_no.click(lambda *a: calendar_share(*a[:4], False, *a[4:]),
                     [user, cal_plan, cal_day, cal_rid, cal_sh_title, cal_sh_ex, cal_sh_notes], ALL)
     cal_sh_manual.click(calendar_manual_share, [user, cal_plan, cal_day], ALL)
+
+    def g_wait(url, uid):
+        return {cal_timer: gr.Timer(active=True), cal_gbar: gr.update(), cal_msg: box(
+            "okbox", "A Google sign-in window opened. Choose your account and press <b>Allow</b>. This page updates by itself. "
+            f"No window? <a href='{esc(url)}' target='_blank' rel='opener'>Open Google sign-in</a>.")}
+
+    def g_check(uid):
+        if not uid or not google_link(uid):
+            return {cal_timer: gr.Timer(active=True)}
+        g = google_link(uid)
+        msg = ("Google Calendar connected. Your upcoming workouts are in the &ldquo;FitPlan workouts&rdquo; calendar."
+               if not g.get("last_error") else "Connected, but adding the workouts didn't work yet. Try Sync now.")
+        return {cal_timer: gr.Timer(active=False), cal_msg: box("okbox", msg), **google_parts(uid)}
+
+    def g_sync(uid):
+        ok, m = calendar_sync(uid)
+        return {cal_msg: box("okbox" if ok else "errbox", esc(m)), **google_parts(uid)}
+
+    def g_off(uid):
+        ok, m = calendar_disconnect(uid)
+        return {cal_msg: box("okbox", esc(m)), cal_timer: gr.Timer(active=False), **google_parts(uid)}
+
+    cal_g_connect.click(g_wait, [cal_g_url, user], ALL,
+                        js="(u, uid) => { if (u) { window.open(u, 'fitplan_google', 'width=520,height=720'); } return [u, uid]; }")
+    cal_timer.tick(g_check, user, ALL)
+    cal_g_sync.click(g_sync, user, ALL)
+    cal_g_off.click(g_off, user, ALL)
 
     # ----- Progress -----
     def progress_page(uid, note=""):
@@ -4050,9 +4728,14 @@ if __name__ == "__main__" or os.environ.get("FITPLAN_LAUNCH") == "1":
     IN_COLAB = "google.colab" in sys.modules
     PORT = int(os.environ.get("PORT", "7860")) if ON_HOSTED else int(os.environ.get("FITPLAN_PORT", "7860"))
     use_ngrok = bool(NGROK_TOKEN) and not ON_HOSTED
+    if ON_HOSTED:
+        # Render/Space: Gradio's start-up self-check gives up if the first page takes over 3 s, which a slow
+        # free server can miss. The host checks the app itself, so skip Gradio's check there.
+        import gradio.networking
+        gradio.networking.url_ok = lambda url: True
     demo.launch(share=(not ON_HOSTED) and (not use_ngrok) and os.environ.get("FITPLAN_SHARE", "1" if IN_COLAB else "0") == "1",
                 server_name="0.0.0.0" if ON_HOSTED else os.environ.get("FITPLAN_HOST", "127.0.0.1"),
-                server_port=PORT, prevent_thread_lock=use_ngrok,
+                server_port=PORT, prevent_thread_lock=True,
                 theme=THEME, css=CSS + DASH_CSS + PAGE_CSS)
     if use_ngrok:
         try:
@@ -4066,5 +4749,7 @@ if __name__ == "__main__" or os.environ.get("FITPLAN_LAUNCH") == "1":
             demo.close()
             demo.launch(share=True, server_name="127.0.0.1", server_port=PORT, prevent_thread_lock=True,
                         theme=THEME, css=CSS + DASH_CSS + PAGE_CSS)
-        if not IN_COLAB:
-            demo.block_thread()
+    add_google_routes(demo.app)              # Google sends members back to /google/callback
+    print(f"Google sign-in comes back to: {base_url()}/google/callback  (add this exact address in Google Cloud)")
+    if not IN_COLAB:
+        demo.block_thread()
