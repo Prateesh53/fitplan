@@ -871,8 +871,9 @@ def email_page(title, lines, button=None):
             f"You get this email because this address was used on FitPlan.</p></div>")
 
 
-def send_email(to, kind, subject, text, html_body):
-    """Send one email. Returns (ok, status). Never raises, so a mail problem never breaks the app."""
+def send_email(to, kind, subject, text, html_body, ics=None):
+    """Send one email. Returns (ok, status). Never raises, so a mail problem never breaks the app.
+    ics = (calendar text, "REQUEST" or "CANCEL") adds a calendar invite that mail apps put in the calendar."""
     if not EMAIL_READY:
         log_email(to, kind, subject, "not sent: email is not set up")
         return False, "not set up"
@@ -881,6 +882,9 @@ def send_email(to, kind, subject, text, html_body):
     msg["From"] = f"FitPlan <{EMAIL_FROM or 'fitplan@test.local'}>"
     msg.set_content(text)
     msg.add_alternative(html_body, subtype="html")
+    if ics:
+        msg.add_attachment(ics[0].encode(), maintype="text", subtype="calendar", filename="invite.ics",
+                           params={"method": ics[1]})
     try:
         if EMAIL_TEST_DIR:
             os.makedirs(EMAIL_TEST_DIR, exist_ok=True)
@@ -898,7 +902,10 @@ def send_email(to, kind, subject, text, html_body):
                                                   "accept": "application/json"},
                                          data=json.dumps({"sender": {"name": "FitPlan", "email": EMAIL_FROM},
                                                           "to": [{"email": to}], "subject": subject,
-                                                          "htmlContent": html_body, "textContent": text}).encode())
+                                                          "htmlContent": html_body, "textContent": text,
+                                                          **({"attachment": [{"name": "invite.ics", "content": __import__("base64")
+                                                              .b64encode(ics[0].encode()).decode()}]} if ics else {})
+                                                          }).encode())
             urllib.request.urlopen(req, timeout=20).read()
         else:
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
@@ -1258,7 +1265,7 @@ def fitplan_calendar(uid, access):
 def plan_events(uid, plan):
     """One Google Calendar event per workout day of a saved plan (days already past are skipped)."""
     prof = get_profile(uid) or {}
-    tz, at = prof.get("timezone") or DEFAULT_TZ, prof.get("workout_time") or DEFAULT_TIME
+    tz, at = user_tz(uid), prof.get("workout_time") or DEFAULT_TIME
     minutes = int(prof.get("session_minutes") or 60)
     today = datetime.now(ZoneInfo(tz)).date().isoformat()
     out = []
@@ -1322,7 +1329,7 @@ def calendar_sync(uid):
                     with db() as conn:
                         conn.execute("INSERT OR REPLACE INTO google_events VALUES (?,?,?,?,?)",
                                      (uid, p_["plan_id"], p_["week_start"], i, eid))
-        now = datetime.now().isoformat(timespec="seconds")
+        now = now_for(uid).isoformat(timespec="seconds")
         with db() as conn:
             conn.execute("UPDATE google_links SET last_sync=?, last_error=NULL WHERE user_id=?", (now, uid))
         print(f"  [calendar] synced {uid}: {added} added, {moved} updated, {removed} removed")
@@ -1337,9 +1344,12 @@ def calendar_sync(uid):
 
 
 def calendar_sync_later(uid):
-    """After a plan is saved: sync in the background so the member never waits for Google."""
+    """After a plan is saved: update whichever calendar the member connected, in the background."""
     if google_link(uid):
         threading.Thread(target=calendar_sync, args=(uid,), daemon=True).start()
+    c = cal_connection(uid)
+    if c and c["kind"] == "email":
+        threading.Thread(target=email_calendar_sync, args=(uid,), daemon=True).start()
 
 
 def calendar_disconnect(uid):
@@ -1359,6 +1369,220 @@ def calendar_disconnect(uid):
         conn.execute("DELETE FROM google_events WHERE user_id=?", (uid,))
     print(f"  [calendar] {uid} disconnected Google Calendar")
     return True, "Disconnected. The FitPlan workouts calendar was removed from your Google Calendar."
+
+
+# ---------------- Live date and time zone, and calendars without Google sign-in ----------------
+# > The member's device tells FitPlan its time zone at sign-in, so "today" and "tomorrow" are the member's
+# > own, not the server's (Render runs on UTC). Two calendar connections need no Google Cloud at all:
+# >   "Send to my email": each workout day is emailed as a calendar invite (Brevo). Gmail, Outlook and Apple
+# >     add it to the calendar. Every date keeps the same invite id, so a changed plan UPDATES the event
+# >     (sequence + 1) and a removed workout is CANCELLED.
+# >   "Calendar link": a private .ics address any calendar app can subscribe to (rest days included).
+with db() as conn:
+    have = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+    for col, kind in [("tz", "TEXT"), ("cal_prompted", "INTEGER DEFAULT 0")]:
+        if col not in have:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {kind}")
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS cal_conn (
+        user_id TEXT PRIMARY KEY, kind TEXT NOT NULL, email TEXT, feed_token TEXT, connected_at TEXT, last_sync TEXT);
+    CREATE TABLE IF NOT EXISTS cal_email_events (
+        user_id TEXT, day TEXT, seq INTEGER, fingerprint TEXT, PRIMARY KEY (user_id, day));
+    """)
+
+
+def user_tz(uid):
+    with db() as conn:
+        row = conn.execute("SELECT tz FROM users WHERE user_id=?", (uid,)).fetchone()
+    tz = (row["tz"] if row else None) or (get_profile(uid) or {}).get("timezone") or DEFAULT_TZ
+    try:
+        ZoneInfo(tz)
+        return tz
+    except Exception:
+        return DEFAULT_TZ
+
+
+# Some browsers still report old zone names (Chrome in India says "Asia/Calcutta").
+OLD_TZ_NAMES = {"Asia/Calcutta": "Asia/Kolkata", "Asia/Katmandu": "Asia/Kathmandu", "Asia/Saigon": "Asia/Ho_Chi_Minh",
+                "Asia/Rangoon": "Asia/Yangon", "Europe/Kiev": "Europe/Kyiv", "America/Buenos_Aires": "America/Argentina/Buenos_Aires",
+                "US/Central": "America/Chicago", "US/Eastern": "America/New_York", "US/Pacific": "America/Los_Angeles",
+                "US/Mountain": "America/Denver", "Pacific/Truk": "Pacific/Chuuk", "Atlantic/Faeroe": "Atlantic/Faroe"}
+
+
+def set_user_tz(uid, tz):
+    """Saved at sign-in from the member's device (e.g. America/Chicago)."""
+    tz = OLD_TZ_NAMES.get(tz or "", tz or "")
+    try:
+        ZoneInfo(tz)
+    except Exception:
+        return
+    if tz:
+        with db() as conn:
+            conn.execute("UPDATE users SET tz=? WHERE user_id=?", (tz, uid))
+
+
+def now_for(uid):
+    return datetime.now(ZoneInfo(user_tz(uid)))
+
+
+def today_for(uid):
+    return now_for(uid).date()
+
+
+def cal_connection(uid):
+    """The member's calendar connection: google / email / link, or None."""
+    if google_link(uid):
+        g = google_link(uid)
+        return {"kind": "google", "connected_at": g["connected_at"], "last_sync": g.get("last_sync"), "email": None}
+    with db() as conn:
+        row = conn.execute("SELECT * FROM cal_conn WHERE user_id=?", (uid,)).fetchone()
+    return dict(row) if row else None
+
+
+def day_map(uid):
+    """date -> (plan, day index), the newest saved plan wins each date."""
+    out = {}
+    for p_ in list_plans(uid):                       # newest first
+        for i, d in enumerate(p_["days"]):
+            out.setdefault(d["date"], (p_, i))
+    return out
+
+
+def _ics_time(day_iso, hhmm, tz, add_min=0):
+    local = datetime.fromisoformat(f"{day_iso}T{hhmm}:00").replace(tzinfo=ZoneInfo(tz)) + timedelta(minutes=add_min)
+    return local.astimezone(ZoneInfo("UTC")).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _ics_text(t):
+    return str(t).replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+
+def ics_vevent(uid, day_iso, d, seq=0, status="CONFIRMED", attendee=None, all_day_rest=False):
+    prof = get_profile(uid) or {}
+    tz, at, mins = user_tz(uid), prof.get("workout_time") or DEFAULT_TIME, int(prof.get("session_minutes") or 60)
+    lines = ["BEGIN:VEVENT", f"UID:fitplan-{uid}-{day_iso}@fitplan", f"DTSTAMP:{datetime.utcnow():%Y%m%dT%H%M%SZ}",
+             f"SEQUENCE:{seq}", f"STATUS:{status}"]
+    if d is None or (d["rest"] and all_day_rest):
+        nxt = (date.fromisoformat(day_iso) + timedelta(days=1)).strftime("%Y%m%d")
+        lines += [f"DTSTART;VALUE=DATE:{day_iso.replace('-', '')}", f"DTEND;VALUE=DATE:{nxt}",
+                  "SUMMARY:FitPlan: Rest day", "TRANSP:TRANSPARENT"]
+    else:
+        lines += [f"DTSTART:{_ics_time(day_iso, at, tz)}", f"DTEND:{_ics_time(day_iso, at, tz, mins)}",
+                  f"SUMMARY:{_ics_text('FitPlan: ' + re.sub(r'[*]', '', d['session']))}",
+                  f"DESCRIPTION:{_ics_text(chr(10).join(it['label'] for it in d['items']) + chr(10) + chr(10) + 'Tick it off in FitPlan > My calendar' + (': ' + APP_URL if APP_URL else '.'))}",
+                  "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Workout in 30 minutes", "TRIGGER:-PT30M", "END:VALARM"]
+    if attendee:
+        lines += [f"ORGANIZER;CN=FitPlan:mailto:{EMAIL_FROM or 'fitplan@example.com'}",
+                  f"ATTENDEE;CN=You;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=FALSE:mailto:{attendee}"]
+    return lines + ["END:VEVENT"]
+
+
+def ics_calendar(events, method=None):
+    head = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//FitPlan//ITS58100//EN", "CALSCALE:GREGORIAN",
+            "X-WR-CALNAME:FitPlan workouts"] + ([f"METHOD:{method}"] if method else [])
+    return "\r\n".join(head + [l for ev in events for l in ev] + ["END:VCALENDAR"]) + "\r\n"
+
+
+def email_calendar_sync(uid):
+    """Send an invite for every new or changed workout day, and a cancel for removed ones. Returns a message."""
+    c = cal_connection(uid)
+    if not c or c["kind"] != "email":
+        return "Email invites are not connected."
+    today = today_for(uid).isoformat()
+    want = {day: (p_, i) for day, (p_, i) in day_map(uid).items() if day >= today and not p_["days"][i]["rest"]}
+    with db() as conn:
+        sent = {r["day"]: dict(r) for r in conn.execute("SELECT * FROM cal_email_events WHERE user_id=?", (uid,))}
+    new = upd = cancelled = 0
+    for day, (p_, i) in sorted(want.items()):
+        d = p_["days"][i]
+        fp = hashlib.sha256(json.dumps([d["session"], [it["label"] for it in d["items"]],
+                                        (get_profile(uid) or {}).get("workout_time"), user_tz(uid)]).encode()).hexdigest()[:16]
+        old = sent.get(day)
+        if old and old["fingerprint"] == fp:
+            continue
+        seq = (old["seq"] + 1) if old else 0
+        ics = ics_calendar([ics_vevent(uid, day, d, seq, attendee=c["email"])], "REQUEST")
+        when = date.fromisoformat(day)
+        subject = f"FitPlan: {re.sub(r'[*]', '', d['session'])} · {wshort(when)} {time_label((get_profile(uid) or {}).get('workout_time'))}"
+        body = [f"{'Updated' if old else 'New'} workout on {when:%A %d %B}:"] + [html.escape(it["label"]) for it in d["items"]]
+        ok, _ = send_email(c["email"], "calendar_invite", subject, "\n".join(body), email_page(subject, body), (ics, "REQUEST"))
+        if ok:
+            with db() as conn:
+                conn.execute("INSERT OR REPLACE INTO cal_email_events VALUES (?,?,?,?)", (uid, day, seq, fp))
+            upd += bool(old)
+            new += not old
+    for day, old in sent.items():
+        if day >= today and day not in want:
+            ics = ics_calendar([ics_vevent(uid, day, None, old["seq"] + 1, "CANCELLED", attendee=c["email"])], "CANCEL")
+            ok, _ = send_email(c["email"], "calendar_cancel", f"FitPlan: workout removed · {wshort(date.fromisoformat(day))}",
+                               "This workout is no longer in your plan.", email_page("Workout removed", ["This day is now a rest day."]),
+                               (ics, "CANCEL"))
+            if ok:
+                cancelled += 1
+                with db() as conn:
+                    conn.execute("DELETE FROM cal_email_events WHERE user_id=? AND day=?", (uid, day))
+    with db() as conn:
+        conn.execute("UPDATE cal_conn SET last_sync=? WHERE user_id=?", (now_for(uid).isoformat(timespec="seconds"), uid))
+    print(f"  [calendar] email invites for {uid}: {new} new, {upd} updated, {cancelled} cancelled")
+    return (f"{new} new and {upd} updated workout invite(s) sent to {c['email']}." if new or upd
+            else "Your calendar already has every workout.") + (f" {cancelled} removed." if cancelled else "")
+
+
+def connect_calendar(uid, kind, email=None):
+    """Connect one calendar way (the member can only have one at a time). Returns (ok, message)."""
+    if kind == "email":
+        email = (email or "").strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            return False, "Please type a valid email address."
+        if not EMAIL_READY:
+            return False, "Email isn't set up on this FitPlan, so invites can't be sent."
+    if google_link(uid) and kind != "google":
+        calendar_disconnect(uid)
+    token = secrets.token_urlsafe(18) if kind == "link" else None
+    with db() as conn:
+        conn.execute("DELETE FROM cal_email_events WHERE user_id=?", (uid,))
+        conn.execute("INSERT OR REPLACE INTO cal_conn (user_id, kind, email, feed_token, connected_at) VALUES (?,?,?,?,?)",
+                     (uid, kind, email, token, datetime.now().isoformat(timespec="seconds")))
+        conn.execute("UPDATE users SET cal_prompted=1 WHERE user_id=?", (uid,))
+    print(f"  [calendar] {uid} connected: {kind}")
+    if kind == "email":
+        return True, email_calendar_sync(uid)
+    return True, "Calendar link ready. Add it to your calendar app."
+
+
+def disconnect_calendar(uid):
+    if google_link(uid):
+        calendar_disconnect(uid)
+    c = cal_connection(uid)
+    if c and c["kind"] == "email":
+        with db() as conn:
+            sent = [r["day"] for r in conn.execute("SELECT day FROM cal_email_events WHERE user_id=? AND day>=?",
+                                                    (uid, today_for(uid).isoformat()))]
+        for day in sent:                                   # take the future workouts out of their calendar
+            ics = ics_calendar([ics_vevent(uid, day, None, 99, "CANCELLED", attendee=c["email"])], "CANCEL")
+            send_in_background(c["email"], "calendar_cancel", f"FitPlan: workout removed · {wshort(date.fromisoformat(day))}",
+                               "FitPlan was disconnected from your calendar.", email_page("Workout removed", ["FitPlan was disconnected."]),
+                               (ics, "CANCEL"))
+    with db() as conn:
+        conn.execute("DELETE FROM cal_conn WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM cal_email_events WHERE user_id=?", (uid,))
+    print(f"  [calendar] {uid} disconnected their calendar")
+    return "Disconnected. FitPlan no longer adds workouts to your calendar."
+
+
+def feed_ics(token):
+    """The private calendar link: every planned day from two weeks ago onwards, rest days as all-day events."""
+    with db() as conn:
+        row = conn.execute("SELECT user_id FROM cal_conn WHERE kind='link' AND feed_token=?", (token or "",)).fetchone()
+    if not row:
+        return None
+    uid = row["user_id"]
+    since = (today_for(uid) - timedelta(days=14)).isoformat()
+    evs = [ics_vevent(uid, day, p_["days"][i], 0, all_day_rest=True) for day, (p_, i) in sorted(day_map(uid).items()) if day >= since]
+    with db() as conn:
+        conn.execute("UPDATE cal_conn SET last_sync=? WHERE user_id=?", (now_for(uid).isoformat(timespec="seconds"), uid))
+    return ics_calendar(evs, "PUBLISH")
+
 
 
 # ---------------- the web addresses Google sends people back to ----------------
@@ -1406,7 +1630,16 @@ def add_google_routes(server):
                             f"<a id='allow' href='{html.escape(go)}' style='background:#2563EB;color:#fff;padding:10px 18px;"
                             "border-radius:8px;text-decoration:none'>Allow</a></div></body></html>")
 
-    routes = [("/google/callback", callback), ("/google/sender", sender)] + ([("/google/fake-consent", fake_consent)] if GOOGLE_FAKE else [])
+    async def feed(token: str):
+        from fastapi.responses import Response
+        body = await asyncio.to_thread(feed_ics, token.removesuffix(".ics"))
+        if body is None:
+            return Response("Not found", status_code=404)
+        return Response(body, media_type="text/calendar; charset=utf-8",
+                        headers={"Content-Disposition": "inline; filename=fitplan.ics", "Cache-Control": "no-cache"})
+
+    routes = [("/google/callback", callback), ("/google/sender", sender), ("/cal/{token}", feed)] + \
+        ([("/google/fake-consent", fake_consent)] if GOOGLE_FAKE else [])
     for path, fn in routes:
         server.add_api_route(path, fn, methods=["GET"])
         server.router.routes.insert(0, server.router.routes.pop())     # before the app's own catch-all pages
@@ -1720,7 +1953,10 @@ class PlanState(TypedDict, total=False):
     next_step: str                 # NEW: where the Coordinator sends the work next
     plan_start: str                # NEW: first day of the plan (ISO date), from the message (or given by the app)
     plan_end: str                  # NEW: last day of the plan (ISO date)
-    plan_dates_note: str           # NEW: why the dates could not be used (past, too long...)
+    plan_dates_note: dict          # NEW: why the dates could not be used (past, too long...) and the question to ask
+    plan_offer: dict               # NEW: dates the Coordinator offers ("Did you mean...?"), used when the member says yes
+    date_answer: str               # NEW: the member's reply to the date question
+    today: str                     # NEW: today's date in the member's own time zone (from their device)
 
 
 # ==========================================================================
@@ -1738,6 +1974,11 @@ WEEKDAYS = [d.lower() for d in DAYS]
 NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
                 "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fourteen": 14, "twenty": 20, "thirty": 30}
 MAX_PLAN_DAYS, MAX_DAYS_AHEAD = 31, 60
+
+
+def next_monday(today=None):
+    t = today or date.today()
+    return t + timedelta(days=7 - t.weekday())
 _MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
 _DAY = r"(mon|tue|wed|thu|fri|sat|sun)(?:day|s|sday|nesday|r|rs|rsday|urday)?\b"
 DATE_PATTERNS = [
@@ -1821,9 +2062,18 @@ def find_length(text):
     return ("months", n) if unit == "month" else ("days", n * (7 if unit == "week" else 1))
 
 
+def short(d):
+    return f"{d.day} {d:%b}"
+
+
+def wshort(d):
+    return f"{d:%a} {d.day} {d:%b}"
+
+
 def parse_plan_dates(text, today=None):
-    """The dates a plan should cover. Returns None (no dates given), {"error": ...}, or
-    {"start", "end", "days", "label"} with ISO dates."""
+    """The dates a plan should cover. Returns None (no dates given), a problem
+    {"error": <the coach's question>, "kind": past|too_long|reversed|day_only|too_far, "offer": {...} or None},
+    or {"start", "end", "days", "label"} with ISO dates."""
     today = today or date.today()
     t = " " + (text or "").lower().replace("’", "'") + " "
     dates = find_dates(t, today)
@@ -1845,6 +2095,26 @@ def parse_plan_dates(text, today=None):
             end = start + timedelta(days=6)
     if start is None and re.search(r"\bthis week\b", t):
         start, end = today, today + timedelta(days=6 - today.weekday())
+    if start is None and re.search(r"\b(this |the )?weekend\b", t):
+        sat = today + timedelta(days=(5 - today.weekday()) % 7)
+        start, end = (today, today) if today.weekday() == 6 else (max(sat, today), sat + timedelta(days=1))
+    if start is None:
+        m = re.search(r"\b(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b", t)
+        if m and 1 <= int(m.group(1)) <= 31:                       # "from the 7th": which month? ask
+            n, d = int(m.group(1)), None
+            for k in range(0, 3):
+                try:
+                    c = add_months(today.replace(day=1), k).replace(day=n)
+                except ValueError:
+                    continue
+                if c >= today:
+                    d = c
+                    break
+            if d:
+                e = d + timedelta(days=(length[1] if length and length[0] == "days" else 7) - 1)
+                return {"error": f"Do you mean {wshort(d)}? If yes, I'll plan {range_label(d, e)}. "
+                                 "Reply \u201cyes\u201d, or type the date you meant.", "kind": "day_only",
+                        "offer": {"start": d.isoformat(), "end": e.isoformat()}}
     if start is None and (length or end):
         start = today + timedelta(days=1)
     if start is None:
@@ -1856,14 +2126,52 @@ def parse_plan_dates(text, today=None):
             end = start + timedelta(days=(length[1] if length else 7) - 1)
     days = (end - start).days + 1
     if start < today:
-        return {"error": f"{start:%a} {start.day} {start:%b %Y} is in the past. Pick today or a later date."}
+        return {"error": f"{short(start)} has already passed (today is {wshort(today)}). When should the plan start? "
+                         f"For example \u201cfrom tomorrow\u201d or \u201cfrom {short(next_monday(today))}\u201d.",
+                "kind": "past", "offer": None}
     if days < 1:
-        return {"error": "The end date is before the start date."}
-    if days > MAX_PLAN_DAYS:
-        return {"error": f"That is {days} days. A plan can be up to {MAX_PLAN_DAYS} days (about one month)."}
+        ok = (start - end).days + 1 <= MAX_PLAN_DAYS and end >= today
+        return {"error": f"The end date ({short(end)}) is before the start date ({short(start)}). "
+                         + (f"Did you mean {short(end)} \u2013 {short(start)}? Reply \u201cyes\u201d, or type the dates again."
+                            if ok else "Please type the dates again."),
+                "kind": "reversed", "offer": {"start": end.isoformat(), "end": start.isoformat()} if ok else None}
     if (start - today).days > MAX_DAYS_AHEAD:
-        return {"error": f"A plan can start at most {MAX_DAYS_AHEAD} days from today."}
+        return {"error": f"{short(start)} is more than {MAX_DAYS_AHEAD} days away. Please pick a start date within the "
+                         "next two months.", "kind": "too_far", "offer": None}
+    if days > MAX_PLAN_DAYS:
+        e1 = add_months(start, 1) - timedelta(days=1)
+        return {"error": f"That's about {days} days, and a plan can be up to one month. Shall I plan the first month, "
+                         f"{range_label(start, e1)}? Reply \u201cyes\u201d, or type other dates.",
+                "kind": "too_long", "offer": {"start": start.isoformat(), "end": e1.isoformat()}}
     return {"start": start.isoformat(), "end": end.isoformat(), "days": days, "label": range_label(start, end)}
+
+
+YES_WORDS = {"yes", "y", "yeah", "yep", "yup", "ok", "okay", "sure", "correct", "right", "yes please", "please do", "do it"}
+
+
+def is_yes(text):
+    return re.sub(r"[^a-z ]", "", (text or "").lower()).strip() in YES_WORDS
+
+
+def ask_dates_text(note, answer="", today=None):
+    """What the Coordinator says when it still needs dates (it keeps asking until they are clear)."""
+    today = today or date.today()
+    if note and note.get("error"):
+        return note["error"]
+    a = (answer or "").strip()
+    if a and len(re.findall(r"[a-z0-9]+", a.lower())) <= 2:
+        return ("I still need a date to plan from. When should it start? You can say \u201ctomorrow\u201d, "
+                f"\u201cnext Monday\u201d or a date like \u201c{short(next_monday(today))}\u201d.")
+    if a:
+        return (f"I couldn't find a date in \u201c{a}\u201d. When should the plan start? For example "
+                f"\u201cfrom {short(today + timedelta(days=13))}\u201d or \u201cfrom next Monday\u201d.")
+    return ASK_DATES
+
+
+def confirm_dates_text(start, end, today=None):
+    today = today or date.today()
+    return (f"Got it. Today is {wshort(today)}, so I'll plan {range_label(start, end)}. Your team is starting now. "
+            "The plan appears below for your OK.")
 
 
 def range_label(start, end):
@@ -1877,8 +2185,8 @@ def plan_dates_list(start, end):
     return [s + timedelta(days=i) for i in range((e - s).days + 1)]
 
 
-ASK_DATES = ("Sure! Which dates should your plan cover? Just reply with them, for example *from tomorrow for one week*, "
-             "*from next Monday*, *2 Dec to 15 Dec* or *for one month*. A plan can be up to one month.")
+ASK_DATES = ("Sure! Which dates should the plan cover? Tell me a start date and how long, for example "
+             "\u201cfrom 7 Dec for one week\u201d or \u201c7 Dec to 20 Dec\u201d. A plan can be up to one month.")
 
 
 def follow_up_request(previous, answer):
@@ -1946,10 +2254,18 @@ def parse_json(text):
             return {}
 
 
+def state_today(state):
+    try:
+        return date.fromisoformat(state.get("today") or "")
+    except ValueError:
+        return date.today()
+
+
 def understand_request(state: PlanState) -> PlanState:
     profile = {k: v["value"] for k, v in state.get("memories", {}).items()}
+    today = state_today(state)
     u = parse_json(llm.invoke(UNDERSTAND_PROMPT.format(profile=json.dumps(profile), request=state["request"],
-                                                       today=f"{date.today():%A %d %B %Y}")).content)
+                                                       today=f"{today:%A %d %B %Y}")).content)
     llm_dates = (str(u.get("plan_start") or ""), str(u.get("plan_end") or ""))
     u = {"wants_plan": bool(u.get("wants_plan", True)), "pain_or_injury": bool(u.get("pain_or_injury", False)),
          "asks_question": bool(u.get("asks_question", False)), "topic": str(u.get("topic") or "training"),
@@ -1957,19 +2273,21 @@ def understand_request(state: PlanState) -> PlanState:
     print(f"  [understand_request] wants_plan={u['wants_plan']} question={u['asks_question']} topic={u['topic']} "
           f"pain={u['pain_or_injury']} updates={len(u['profile_updates'])}")
     if state.get("plan_start") and state.get("plan_end"):          # dates given directly by the app
-        got = parse_plan_dates(f"from {state['plan_start']} to {state['plan_end']}")
+        got = parse_plan_dates(f"from {state['plan_start']} to {state['plan_end']}", today)
     else:                                                          # read from the message: code first
-        got = parse_plan_dates(state["request"])
+        got = parse_plan_dates(state["request"], today)
         if got is None and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", x) for x in llm_dates):
-            got = parse_plan_dates(f"from {llm_dates[0]} to {llm_dates[1]}")       # wording the code did not know
+            got = parse_plan_dates(f"from {llm_dates[0]} to {llm_dates[1]}", today)  # wording the code did not know
             if got and "error" not in got:
                 print("  [plan_dates] dates read by the LLM and checked by the same code rules")
     if got and "error" not in got:
         print(f"  [plan_dates] {got['label']}")
-        return {"understanding": u, "plan_start": got["start"], "plan_end": got["end"], "plan_dates_note": ""}
-    note = got["error"] if got else ""
-    print(f"  [plan_dates] {'not usable: ' + note if note else 'no dates given'}")
-    return {"understanding": u, "plan_start": "", "plan_end": "", "plan_dates_note": note}
+        return {"understanding": u, "plan_start": got["start"], "plan_end": got["end"], "plan_dates_note": {},
+                "plan_offer": {}}
+    note = got or {}
+    print(f"  [plan_dates] {'not usable (' + note['kind'] + ')' if note else 'no dates given'}")
+    return {"understanding": u, "plan_start": "", "plan_end": "", "plan_dates_note": note,
+            "plan_offer": note.get("offer") or {}}
 
 
 def update_memory(state: PlanState) -> PlanState:
@@ -2273,6 +2591,7 @@ def planner(state: PlanState) -> PlanState:
                  f"Member details (shared with consent): {json.dumps(state.get('member') or {})}\n"
                  f"ProgressReport from the Progress Checker: {json.dumps(state.get('progress_report') or {})}\n"
                  f"Community workouts the member saved to their profile: {json.dumps(saved_for_planner(state))}\n"
+                 f"Today (member's time): {state_today(state):%A %d %B %Y}\n"
                  f"Plan these dates ({len(plan_dates_list(state['plan_start'], state['plan_end']))} days): "
                  f"{', '.join(f'{d:%a} {d.day} {d:%b}' for d in plan_dates_list(state['plan_start'], state['plan_end']))}\n"
                  f"Notes for this plan only: {state['understanding']['this_week_notes'] or 'none'}\n"
@@ -2351,8 +2670,8 @@ def save_plan(state: PlanState) -> PlanState:
     rec = make_plan_record(state["plan"], state.get("plan_start"), state.get("plan_end"))   # the dated days to check off
     gateway.private_put(("member", state["session_user"]), state["athlete_id"], "plans", rec["plan_id"], rec)
     print(f"  [save_plan] plan {rec['plan_id']} for {range_label(rec['week_start'], rec['week_end'])} saved to My calendar")
-    if google_link(state["athlete_id"]):
-        print(f"  [save_plan] Google Calendar connected: adding the workouts there in the background")
+    if cal_connection(state["athlete_id"]):
+        print(f"  [save_plan] a calendar is connected: adding the workouts there in the background")
         calendar_sync_later(state["athlete_id"])
     return {"status": "saved"}
 
@@ -2453,7 +2772,7 @@ def make_plan_record(plan_md, start=None, end=None, today=None):
         days.append({"day": f"{d:%A}", "date": d.isoformat(), "session": session,
                      "rest": rest, "items": items, "report": report, "checkin": None})
     now = datetime.now()
-    return {"plan_id": f"plan-{now:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}", "saved_at": now.isoformat(timespec="seconds"),
+    return {"plan_id": f"plan-{now:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}", "saved_at": now.isoformat(timespec="microseconds"),
             "week_start": start, "week_end": end, "days": days, "plan_md": plan_md}
 
 
@@ -2511,7 +2830,7 @@ def complete_day(uid, plan_id, idx, done_labels, sleep, soreness, rhr=None, hrv=
               "iso_week": d0.isocalendar()[1], "plan_week": plan["week_start"], "readiness": score, "zone": zone,
               "done": len(done_labels), "total": total, "pct": round(100 * len(done_labels) / total) if total else 0,
               "done_labels": done_labels, "sleep": sleep, "soreness": soreness, "rpe": rpe,
-              "saved_at": datetime.now().isoformat(timespec="seconds")}
+              "saved_at": now_for(uid).isoformat(timespec="seconds")}
     day["checkin"] = result
     gateway.private_put(me, uid, "plans", plan_id, plan)
     gateway.log(me, "daily_checkin", f"{uid}/plans/{day['date']}", True,
@@ -2685,8 +3004,11 @@ def plan_work(state):
         why += " (no workouts logged yet, so a starter week replaces the review)"
     if "planner" in steps and not state.get("plan_start"):         # a plan, but no usable dates: ask, don't guess
         steps = [x for x in steps if x not in ("progress_analyst", "starter_setup", "planner")] + ["ask_dates"]
-        why = ("the member wants a plan but " + (state.get("plan_dates_note") or "gave no dates") +
-               ", so the Coordinator asks which dates before any agent works")
+        kind = (state.get("plan_dates_note") or {}).get("kind")
+        why = ("the member wants a plan but " + ({"past": "the start date has passed", "too_long": "asked for more than a month",
+                                                  "reversed": "the end is before the start", "day_only": "gave only a day number",
+                                                  "too_far": "the start is too far ahead"}.get(kind, "gave no clear dates")) +
+               ", so the Coordinator asks before any agent works")
     return steps or ["acknowledge"], why or "matches the request", by
 
 
@@ -2720,8 +3042,7 @@ def coordinator(state: PlanState) -> PlanState:
         if last == "revise":
             order = ["planner"] + list(order)
     if order and order[0] == "ask_dates":                            # ask the member which dates to plan
-        note = state.get("plan_dates_note")
-        ask = (f"I can't use those dates: {note}\n\n" if note else "") + ASK_DATES
+        ask = ask_dates_text(state.get("plan_dates_note") or {}, state.get("date_answer") or "", state_today(state))
         prev = state.get("reply") or ""
         upd = {"reply": (prev + "\n\n---\n\n" + ask) if prev else ask, "status": "needs_dates"}
         print(f"  [coordinator] asks the member for the plan dates")
@@ -2843,7 +3164,8 @@ def remove_test_members():
     """Delete every trace of the test members: accounts, memory, library records, log rows, conversations."""
     ids = TEST_IDS + ["test-member-C"]
     with db() as conn:
-        for t in ["password_resets", "email_codes", "google_links", "google_events", "oauth_states", "profiles", "users"]:
+        for t in ["password_resets", "email_codes", "google_links", "google_events", "oauth_states", "cal_conn",
+                  "cal_email_events", "profiles", "users"]:
             conn.execute(f"DELETE FROM {t} WHERE user_id LIKE 'test-member-%'")
         conn.execute("DELETE FROM emails WHERE to_email LIKE '%@fitplan.test'")
     for uid in ids:
@@ -3174,7 +3496,7 @@ def greet_html(uid):
     prof = get_profile(uid) or {}
     r = get_recovery_status.invoke({"athlete_id": uid})
     h = get_training_history.invoke({"athlete_id": uid})
-    hour = datetime.now().hour
+    hour = now_for(uid).hour                         # the member's own clock, not the server's
     hello = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
     if r.get("has_data"):
         col = {"green": "#16A34A", "yellow": "#D97706", "red": "#DC2626"}[r["zone"]]
@@ -3814,6 +4136,25 @@ def has_history(uid):
 
 
 PAGE_CSS += """
+.strip .wrap {display:grid !important; grid-template-columns:repeat(7, minmax(0, 1fr)); gap:8px}
+.strip.prev .wrap {grid-template-columns:1fr}
+.strip label {display:flex !important; flex-direction:column; align-items:flex-start !important; min-height:112px;
+              border:1px solid #E2E8F0 !important; border-radius:14px !important; padding:10px 12px !important;
+              white-space:pre-line; line-height:1.45; font-size:13.5px !important}
+.strip.prev label {min-height:0; padding:7px 10px !important; font-size:12.5px !important}
+.strip label::first-line {font-size:11px; font-weight:800; letter-spacing:.05em; color:#2563EB}
+.strip label input {position:absolute; opacity:0; pointer-events:none}
+.strip label:has(input:checked) {box-shadow:0 0 0 3px #93B4F8 !important}
+.prevhead {display:flex; justify-content:space-between; align-items:baseline} .prevhead span {font-size:12px; color:#5B6B82}
+.chooser {background:#fff; border:1px solid #E2E8F0; border-radius:16px; padding:16px 18px !important; box-shadow:0 18px 50px rgba(15,23,42,.10)}
+.wayinfo {background:#F8FAFF; border:1px solid #DBE5FB; border-radius:12px; padding:12px 14px; display:flex; flex-direction:column; gap:4px}
+.cpill {font-size:12px; font-weight:700; border-radius:999px; padding:3px 9px; background:#F1F5F9; color:#475569; margin-left:6px}
+.cpill.ok {background:#DCFCE7; color:#166534}
+.lbtn {display:inline-block; background:#2563EB; color:#fff !important; text-decoration:none; font-weight:700; border-radius:10px; padding:9px 14px}
+.status {display:flex; gap:18px; flex-wrap:wrap; font-size:14px; color:#334155; padding:6px 2px} .status i {color:#8A97AB; font-size:12px}
+.calprompt {background:#F8FAFF !important; border:2px solid #BFD3FB !important; border-radius:14px !important; padding:12px 14px !important}
+.chatcard {background:#fff !important; border:1px solid #E2E8F0 !important; border-radius:16px !important; padding:14px 16px !important}
+.chathead {font-size:17px}
 .gbar {display:flex; align-items:center; gap:14px; flex-wrap:wrap; background:#fff; border:1px solid #E2E8F0;
        border-radius:16px; padding:14px 18px !important; margin:6px 0 4px}
 .gbar.on {border:2px solid #16A34A}
@@ -3859,8 +4200,41 @@ def summary_html(name, dob, goal, level, days, minutes, equipment, split):
             "".join(f"<div><span>{k}:</span> <b>{esc(v)}</b></div>" for k, v in items) + "</div></div>")
 
 
+TZ_JS3 = "(a, b, t) => [a, b, Intl.DateTimeFormat().resolvedOptions().timeZone]"   # the device's time zone, sent at sign-in
+CAL_WAYS = ["Send to my email (easiest)", "Calendar link"] + (["Google Calendar (live)"] if CAL_READY else [])
+CAL_WAY_KIND = {CAL_WAYS[0]: "email", CAL_WAYS[1]: "link", "Google Calendar (live)": "google"}
+CAL_WAY_TEXT = {
+    "email": ("&#128231; Send to my email", "EASIEST", "Each workout arrives as a calendar invite and lands in your calendar by itself. "
+              "Changes update the same event.", "Gmail / Google, Outlook, Apple · no sign-in · one invite per workout day"),
+    "link": ("&#10227; Calendar link", "", "One private link you add to any calendar app, rest days included. No email, no sign-in.",
+             "Apple and Outlook check every 5–15 minutes · Google every few hours"),
+    "google": ("G Google Calendar", "LIVE", "Sign in with Google once. Workouts appear and move within seconds, in a separate "
+               "&ldquo;FitPlan workouts&rdquo; calendar.", "Google accounts only")}
+
+
+def cal_way_html(way):
+    t, tag, what, where = CAL_WAY_TEXT[CAL_WAY_KIND.get(way, "email")]
+    return (f"<div class='wayinfo'><div><b>{t}</b>{f' <span class=cpill>{tag}</span>' if tag else ''}</div>"
+            f"<div>{what}</div><div class='mini'>{where}</div></div>")
+
+
+STRIP_STYLE = {"rest": "background:#F7F9FC !important;color:#64748B !important",
+               "done": "background:#F0FDF4 !important;border-color:#16A34A !important",
+               "missed": "background:#FEF2F2 !important;border-color:#FCA5A5 !important",
+               "today": "background:#FFFFFF !important;border:2px solid #2563EB !important",
+               "up": "background:#FFFFFF !important", "nop": "background:#FFFFFF !important;border-style:dashed !important;color:#8A97AB !important"}
+
+
+def strip_css(elem, statuses, today_first=False):
+    rules = [f"#{elem} label:nth-of-type({k + 1}){{{STRIP_STYLE[st]}}}" for k, st in enumerate(statuses)]
+    if today_first and statuses and statuses[0] == "done":
+        rules.append(f"#{elem} label:nth-of-type(1){{border:2px solid #16A34A !important}}")
+    return "".join(rules)
+
+
 with gr.Blocks(title="FitPlan") as demo:
     user = gr.State(None)
+    tz_box = gr.Textbox(visible=False)                 # the member's time zone, read from their device at start
     top = gr.HTML(topbar())
     with gr.Row(visible=False, elem_classes="nav") as app_nav:
         nav_dash = gr.Button("Dashboard", variant="primary", scale=0, min_width=100)
@@ -3994,9 +4368,9 @@ with gr.Blocks(title="FitPlan") as demo:
             p_pref = gr.Textbox(label="Exercises you'd like to avoid or prefer (optional)", placeholder="e.g. No back squats, I prefer the hack squat")
             p_watch = gr.Radio(["Yes", "No"], label="Do you wear a fitness watch?", value="No", elem_classes="choice",
                                info="With a watch, your coach also uses heart rate to judge how rested you are.")
-            with gr.Row(visible=CAL_READY):
+            with gr.Row():
                 p_time = gr.Dropdown([(time_label(t), t) for t in WORKOUT_TIMES], value=DEFAULT_TIME, label="Usual workout time",
-                                     info="Used for your Google Calendar events and reminders.")
+                                     info="Used for your calendar events and reminders.")
                 p_tz = gr.Dropdown(TIMEZONES, value=DEFAULT_TZ, label="Time zone")
             with gr.Row():
                 p_back2 = gr.Button("Back", elem_classes="big", scale=0, min_width=120)
@@ -4026,10 +4400,20 @@ with gr.Blocks(title="FitPlan") as demo:
     thread = gr.State("")
     with gr.Column(visible=False) as home_view:
         home_html = gr.HTML("")
-        with gr.Group():
+        with gr.Row(visible=False, elem_classes="calprompt") as dash_cal_prompt:
+            dash_cal_prompt_html = gr.HTML("")
+            dash_cal_yes = gr.Button("Yes, connect", variant="primary", scale=0, min_width=150)
+            dash_cal_no = gr.Button("Not now", scale=0, min_width=110)
+        with gr.Row(equal_height=True, elem_classes="statusline"):
+            dash_status = gr.HTML("")
+            dash_cal_btn = gr.Button("Calendar settings", size="sm", scale=0, min_width=170)
+        with gr.Column(elem_classes="chatcard"):
+            gr.HTML("<div class='chathead'><b>Ask your coach</b></div>")
+            chat = gr.Chatbot(value=[], show_label=False, layout="bubble", min_height=90, max_height=440,
+                              placeholder="Type what you need, e.g. <i>Plan my workouts</i>. If something is missing, your coach asks.",
+                              elem_id="coachchat")
             with gr.Row():
-                ask = gr.Textbox(placeholder="Ask your coach, e.g. Plan from tomorrow for one week, or Give me a meal plan",
-                                 show_label=False, scale=5)
+                ask = gr.Textbox(placeholder="Ask your coach…", show_label=False, scale=5)
                 ask_btn = gr.Button("Send", variant="primary", elem_classes="big", scale=1, min_width=160)
         with gr.Row():
             gr.HTML("<div class='tip' style='text-align:left;padding-top:10px'>Try:</div>")
@@ -4037,7 +4421,7 @@ with gr.Blocks(title="FitPlan") as demo:
             ex2 = gr.Button("Plan the next 2 weeks", size="sm", scale=0, min_width=190)
             ex3 = gr.Button("How am I progressing?", size="sm", scale=0, min_width=190)
             ex4 = gr.Button("Give me a meal plan", size="sm", scale=0, min_width=180)
-            new_chat = gr.Button("Start a new conversation", size="sm", scale=0, min_width=210)
+            new_chat = gr.Button("New conversation", size="sm", scale=0, min_width=170)
         with gr.Row(visible=False, elem_classes="card") as sample_row:
             gr.HTML("<div><b>No workouts yet.</b> The Progress Checker needs a few weeks of training to review. Check off "
                     "days in <b>My calendar</b> as you train, or load 4 weeks of made-up sample workouts to try FitPlan now.</div>")
@@ -4067,18 +4451,45 @@ with gr.Blocks(title="FitPlan") as demo:
     # ---------- My calendar: check off each day, see the result, share it ----------
     cal_rid = gr.State("")
     with gr.Column(visible=False) as cal_view:
-        gr.HTML("<div class='h2'>My calendar</div><div class='sub'>Your saved plans. Pick a day, tick what you did, and save "
-                "your day. FitPlan works out your rest score, and your Progress Checker can suggest sharing the workout.</div>")
-        with gr.Row(equal_height=True, visible=CAL_READY):          # only when Google Calendar is set up
-            cal_gbar = gr.HTML("")
-            cal_g_connect = gr.Button("Connect Google Calendar", variant="primary", scale=0, min_width=240, visible=False)
-            cal_g_sync = gr.Button("Sync now", scale=0, min_width=120, visible=False)
-            cal_g_off = gr.Button("Disconnect", scale=0, min_width=130, visible=False)
+        cal_head = gr.HTML("<div class='h2'>My calendar</div>")
+        # ----- connect a calendar (one small bar + a chooser) -----
+        with gr.Row(equal_height=True, elem_classes="connbar"):
+            cal_conn_bar = gr.HTML("")
+            cal_conn_open = gr.Button("Connect a calendar", variant="primary", scale=0, min_width=200)
+            cal_conn_sync = gr.Button("Send updates now", scale=0, min_width=170, visible=False)
+            cal_conn_off = gr.Button("Disconnect", scale=0, min_width=130, visible=False)
+        with gr.Column(visible=False, elem_classes="chooser") as cal_chooser:
+            gr.HTML("<div style='font-size:19px;font-weight:800'>How should FitPlan add your workouts?</div>")
+            cal_way = gr.Radio(CAL_WAYS, value=CAL_WAYS[0], label="Choose one", elem_classes="choice")
+            cal_way_info = gr.HTML(cal_way_html(CAL_WAYS[0]))
+            with gr.Row(visible=True) as cal_email_row:
+                cal_email = gr.Textbox(label="Send my workouts to", scale=4)
+                cal_email_go = gr.Button("Send my plan", variant="primary", scale=0, min_width=170)
+            with gr.Row(visible=False) as cal_link_row:
+                cal_link_go = gr.Button("Create my calendar link", variant="primary", scale=0, min_width=230)
+            with gr.Row(visible=False) as cal_google_row:
+                cal_g_connect = gr.Button("Continue with Google", variant="primary", scale=0, min_width=220)
+            cal_link_box = gr.HTML("")
+            cal_conn_close = gr.Button("Close", size="sm", scale=0, min_width=100)
         cal_g_url = gr.Textbox(visible=False)
         cal_timer = gr.Timer(3, active=False)
-        cal_plan = gr.Dropdown([], label="Saved plan", interactive=True)
-        cal_week = gr.HTML("")
-        cal_day = gr.Radio([], label="Pick a day", elem_classes="choice")
+        # ----- today and the next 6 days, and the last 7 days -----
+        cal_show_prev = gr.State(False)
+        with gr.Row():
+            cal_prev_btn = gr.Button("\u2190 Last 7 days", size="sm", scale=0, min_width=150)
+            gr.HTML("<div style='font-weight:800;font-size:16px;padding-top:6px'>Today and the next 6 days</div>")
+        cal_strip_css = gr.HTML("")
+        with gr.Row(equal_height=False):
+            with gr.Column(scale=2, min_width=240, visible=False) as cal_prev_col:
+                cal_prev_head = gr.HTML("")
+                cal_prev = gr.Radio([], label="Last 7 days", show_label=False, elem_classes="strip prev", elem_id="cal_prev")
+            with gr.Column(scale=7):
+                cal_strip = gr.Radio([], label="Next 7 days", show_label=False, elem_classes="strip", elem_id="cal_strip")
+        gr.HTML("<div class='mini'>Today is always first. A finished day stays here as Done for the rest of the day, then "
+                "moves into Last 7 days. Rest days are shown too. Tap a day to open it.</div>")
+        cal_plan = gr.Dropdown([], label="Saved plan", interactive=True, visible=False)   # set by the strip (kept for check-in)
+        cal_week = gr.HTML("", visible=False)
+        cal_day = gr.Radio([], label="Pick a day", visible=False)
         with gr.Column(visible=False) as cal_day_box:
             cal_day_head = gr.HTML("")
             cal_items = gr.CheckboxGroup([], label="Tick every exercise you did", elem_classes="choice")
@@ -4231,18 +4642,42 @@ with gr.Blocks(title="FitPlan") as demo:
         return {"feed": [], "trace": "", "report": {}, "plan": "", "status": "", "share": None, "reply": "",
                 "feedback": "", "checker": ("ready", "Waiting for your request"),
                 "coach": ("ready", "Waiting for your request"), "handed": False,
-                "co": ("ready", "Waiting for your message", ""), "order": None, "qa": None}
+                "co": ("ready", "Waiting for your message", ""), "order": None, "qa": None, "chat": [], "reply_done": False}
 
     def render(d, uid, show_tech):
         paused_plan = d.get("status") == "pending" and d.get("plan")
-        reply = gr.update(value=d.get("reply") or "", visible=bool(d.get("reply")))
+        reply = gr.update(value="", visible=False)                      # replies are chat bubbles now
+        bubbles = list(d.get("chat") or [])
+        if d.get("reply") and not d.get("reply_done"):
+            bubbles.append({"role": "assistant", "content": d["reply"]})
+        waiting = d.get("status") == "needs_dates"
         return {team: team_html(d["checker"][0], d["coach"][0], d["checker"][1], d["coach"][1], d["handed"],
                                 d.get("co"), d.get("order"), d.get("qa")),
                 feed_box: feed_html(d["feed"], show_tech), report_box: report_html(d["report"]),
                 plan_box: plan_html(d["plan"], d["status"], d.get("feedback", ""), d.get("dates", "")), reply_box: reply,
                 decide_row: gr.update(visible=bool(paused_plan)), changes_row: gr.update(visible=False),
                 share_box: share_html(d["share"]), share_row: gr.update(visible=bool(d["share"])),
-                home_html: greet_html(uid), dash: d, sample_row: gr.update(visible=not has_history(uid))}
+                home_html: greet_html(uid), dash: d, sample_row: gr.update(visible=not has_history(uid)), chat: bubbles,
+                ask: gr.update(placeholder="Type the dates, e.g. from 7 Dec for one week" if waiting else "Ask your coach…"),
+                **dash_extras(uid)}
+
+    def dash_extras(uid):
+        """The live date line and the calendar status (top of the Dashboard)."""
+        if not uid:
+            return {}
+        n, c = now_for(uid), cal_connection(uid)
+        names = {"google": "Google Calendar (live)", "email": "Email invites", "link": "Calendar link"}
+        cal = (f"<b style='color:#166534'>&#9679; {names[c['kind']]}</b>" if c else "<b style='color:#475569'>Not connected</b>")
+        line = (f"<div class='status'><span>&#128344; Today: <b>{n:%a} {n.day} {n:%b %Y} · {n:%I:%M %p}</b> · "
+                f"{esc(user_tz(uid).replace('_', ' '))} <i>from your device</i></span><span>&#128197; Calendar: {cal}</span></div>")
+        with db() as conn:
+            row = conn.execute("SELECT email, email_verified, cal_prompted FROM users WHERE user_id=?", (uid,)).fetchone()
+        ask_now = bool(row) and not c and not row["cal_prompted"] and EMAIL_READY
+        prompt = ("<div><b>&#128197; Put your workouts in your calendar?</b><div style='color:#5B6B82;font-size:14px'>"
+                  f"We'll send each workout as a calendar invite to <b>{esc(row['email'])}</b>. You can change or stop it in "
+                  "My calendar.</div></div>") if ask_now else ""
+        return {dash_status: line, dash_cal_btn: gr.update(value="Calendar settings" if c else "Connect a calendar"),
+                dash_cal_prompt: gr.update(visible=ask_now), dash_cal_prompt_html: prompt}
 
     def add(d, text, who, kind="done", tech_=""):
         d["feed"] = [f for f in d["feed"] if f["kind"] != "now"]     # a finished step replaces its "working" line
@@ -4328,6 +4763,10 @@ with gr.Blocks(title="FitPlan") as demo:
                     ev = next((e for e in reversed(lg) if e["event"] in ("assign", "report_back")), None)
                     if ev and ev["event"] == "assign":
                         d["order"] = list(ev["steps"])
+                        if "planner" in ev["steps"] and d.get("plan_dates") and not d.get("confirmed"):
+                            d["confirmed"] = True
+                            d["chat"].append({"role": "assistant", "content": confirm_dates_text(
+                                *d["plan_dates"], date.fromisoformat(d.get("today") or today_for(uid).isoformat()))})
                         if "coach_answer" in ev["steps"]:
                             d["qa"] = ("waiting", "Waiting for the Coordinator")
                         d["co"] = ("watching", "Sending this to the " + ", then the ".join(AGENTS.get(x, x) for x in ev["steps"]),
@@ -4350,11 +4789,17 @@ with gr.Blocks(title="FitPlan") as demo:
                     if upd.get("status") == "needs_dates":
                         d["co"] = ("done", "Asked you which dates to plan", d["co"][2])
                         d["status"] = "needs_dates"
+                        d["pending"] = d.get("pending_base") or d.get("asked")
                     if upd.get("reply"):
                         d["reply"] = upd["reply"]
                     if upd.get("status") == "reviewed":
                         d["coach"] = ("ready", "Not needed this time")
                     continue
+                if node == "understand_request":
+                    d["plan_dates"] = (upd["plan_start"], upd["plan_end"]) if upd.get("plan_start") else None
+                    d["offer"] = upd.get("plan_offer") or {}
+                    if d["plan_dates"]:
+                        d["dates"] = range_label(*d["plan_dates"])
                 if node == "progress_analyst":
                     d["report"] = upd.get("progress_report") or {}
                     d["checker"] = ("done", "Report finished and sent to the Coordinator")
@@ -4386,18 +4831,32 @@ with gr.Blocks(title="FitPlan") as demo:
                             else "Kept your workout private. Nothing was shared")
                 add(d, text, who, "done", last_log or f"[{node}]")
             yield render(d, uid, show_tech)
+        if d.get("reply") and not d.get("reply_done"):
+            d["chat"].append({"role": "assistant", "content": d["reply"]})
+            d["reply_done"] = True
         yield render(d, uid, show_tech)
 
     def on_ask(msg_, uid, show_tech, dates=None, prev=None):
-        msg_ = (msg_ or "").strip() or "Plan my workouts"
-        if prev and prev.get("status") == "needs_dates" and prev.get("asked") and parse_plan_dates(msg_) is not None:
-            msg_ = follow_up_request(prev["asked"], msg_)              # the answer to "which dates?"
+        msg_ = (msg_ or "").strip()
+        if not msg_:
+            return
         tid = f"ui-{uuid.uuid4().hex[:6]}"
         d = fresh_dash()
-        d["asked"] = msg_
-        add(d, f"You asked: \u201c{msg_}\u201d", "You", "done", f"thread_id={tid}")
+        d["chat"] = list((prev or {}).get("chat") or []) + [{"role": "user", "content": msg_}]
+        today = today_for(uid)
+        d["today"] = today.isoformat()
+        request, extra, base = msg_, {}, msg_
+        if prev and prev.get("status") == "needs_dates" and prev.get("pending"):
+            base = prev["pending"]                                     # this message answers "which dates?"
+            if is_yes(msg_) and prev.get("offer"):
+                request, extra = base, {"plan_start": prev["offer"]["start"], "plan_end": prev["offer"]["end"]}
+            else:
+                request, extra = follow_up_request(base, msg_), {"date_answer": msg_}
+        d["asked"], d["pending_base"] = request, base
+        add(d, f"You asked: \u201c{request}\u201d", "You", "done", f"thread_id={tid}")
         yield {**render(d, uid, show_tech), thread: tid, ask: ""}
-        payload = {"session_user": uid, "athlete_id": uid, "request": msg_, "revisions": 0, "plan_start": "", "plan_end": ""}
+        payload = {"session_user": uid, "athlete_id": uid, "request": request, "revisions": 0, "plan_start": "", "plan_end": "",
+                   "date_answer": "", "today": today.isoformat(), **extra}
         if dates:                                    # dates given directly by the app
             payload.update(plan_start=dates[0], plan_end=dates[1])
         for out in stream_graph(uid, tid, payload, d, show_tech):
@@ -4454,15 +4913,18 @@ with gr.Blocks(title="FitPlan") as demo:
         ok, m = send_email_code(uid)
         return box("okbox" if ok else "errbox", esc(m))
 
-    def on_signin(u, p):
+    def on_signin(u, p, tz=""):
         ok, msg, uid = login(u, p)
         if not ok:
             return {si_msg: box("errbox", esc(msg))}
+        set_user_tz(uid, tz)                        # live date and time come from the member's own device
         if needs_email_check(uid):                  # the email isn't confirmed yet: send a code first
             return {si_msg: "", si_pw: "", **verify_screen(uid, send_code_note(uid))}
         return enter_app(uid)
 
-    def on_verify(uid, code):
+    def on_verify(uid, code, tz=""):
+        if uid:
+            set_user_tz(uid, tz)
         if not uid:
             return {**show("signin"), si_msg: box("errbox", "Please sign in again.")}
         ok, msg = verify_email_code(uid, code)
@@ -4572,7 +5034,10 @@ with gr.Blocks(title="FitPlan") as demo:
     # ---------------- wiring ----------------
     ALL = list(VIEW_COLS.values()) + [user, top, si_note, si_user, si_pw, si_msg, su_msg, su_pw, su_pw2,
                                       pending, vf_head, vf_code, vf_msg, p_time, p_tz,
-                                      cal_gbar, cal_g_connect, cal_g_sync, cal_g_off, cal_g_url, cal_timer,
+                                      cal_g_connect, cal_g_url, cal_timer, chat, dash_status, dash_cal_btn, dash_cal_prompt,
+                                      dash_cal_prompt_html, cal_conn_bar, cal_conn_open, cal_conn_sync, cal_conn_off, cal_chooser,
+                                      cal_way, cal_way_info, cal_email_row, cal_email, cal_link_row, cal_google_row, cal_link_box,
+                                      cal_show_prev, cal_prev_btn, cal_prev_col, cal_prev_head, cal_prev, cal_strip, cal_strip_css, cal_save, cal_head,
                                       fp_email, fp_msg, reset_token, rs_head, rs_pw, rs_pw2, rs_msg,
                                       step1, step2, step3, p_steps, p_msg, p_summary, saved_html, home_html,
                                       p_name, p_dob, p_sex, p_units, p_h, p_w, p_goal, p_level, p_days, p_min,
@@ -4590,9 +5055,9 @@ with gr.Blocks(title="FitPlan") as demo:
                                       d_files, d_which, d_table, d_tech_txt, r_status, r_review, r_table, r_tech]
 
     for ev in [si_btn.click, si_user.submit, si_pw.submit]:
-        ev(on_signin, [si_user, si_pw], ALL)
+        ev(on_signin, [si_user, si_pw, tz_box], ALL, js=TZ_JS3)
     for ev in [vf_btn.click, vf_code.submit]:
-        ev(on_verify, [pending, vf_code], ALL)
+        ev(on_verify, [pending, vf_code, tz_box], ALL, js=TZ_JS3)
     vf_resend.click(lambda uid: {vf_msg: send_code_note(uid) if uid else box("errbox", "Please sign in again.")}, pending, ALL)
     vf_back.click(lambda: {**show("signin"), pending: None, vf_msg: "", si_note: ""}, None, ALL)
     su_in = [su_name, su_email, su_pw, su_pw2, su_agree]
@@ -4639,11 +5104,11 @@ with gr.Blocks(title="FitPlan") as demo:
                           dash: {}, thread: ""}, None, ALL)
     for ev in [ask.submit, ask_btn.click]:
         ev(lambda m, uid, t, d: (yield from on_ask(m, uid, t, prev=d)), [ask, user, tech, dash], ALL)
-    ex1.click(lambda uid, t: (yield from on_ask("Plan from tomorrow for 1 week", uid, t)), [user, tech], ALL)
-    ex2.click(lambda uid, t: (yield from on_ask("Plan the next 2 weeks", uid, t)), [user, tech], ALL)
+    ex1.click(lambda uid, t, d: (yield from on_ask("Plan from tomorrow for 1 week", uid, t, prev=d)), [user, tech, dash], ALL)
+    ex2.click(lambda uid, t, d: (yield from on_ask("Plan the next 2 weeks", uid, t, prev=d)), [user, tech, dash], ALL)
 
-    ex3.click(lambda uid, t: (yield from on_ask("How am I progressing?", uid, t)), [user, tech], ALL)
-    ex4.click(lambda uid, t: (yield from on_ask("Can you give me a simple meal plan for my goal?", uid, t)), [user, tech], ALL)
+    ex3.click(lambda uid, t, d: (yield from on_ask("How am I progressing?", uid, t, prev=d)), [user, tech, dash], ALL)
+    ex4.click(lambda uid, t, d: (yield from on_ask("Can you give me a simple meal plan for my goal?", uid, t, prev=d)), [user, tech, dash], ALL)
     new_chat.click(lambda uid: render(fresh_dash(), uid, False) | {thread: ""}, user, ALL)
     tech.change(lambda d, t: feed_html((d or {}).get("feed", []), t), [dash, tech], feed_box)
     approve_btn.click(lambda uid, tid, d, t: (yield from on_decide(True, "", uid, tid, d, t)), [user, thread, dash, tech], ALL)
@@ -4738,35 +5203,100 @@ with gr.Blocks(title="FitPlan") as demo:
     c_my_save.click(community_update_copy, [user, c_my_list, c_my_ex, c_my_notes, c_filter, c_list, c_tech], ALL)
 
     # ----- My calendar -----
-    def google_parts(uid, note=""):
-        """The Google Calendar bar at the top of My calendar."""
-        g = google_link(uid)
-        cal_svg = ("<svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.2' "
-                   "stroke-linecap='round' aria-hidden='true'><rect x='3' y='4' width='18' height='17' rx='2'/>"
-                   "<path d='M8 2v4M16 2v4M3 10h18'/>" + ("<path d='m9 15 2 2 4-4'/>" if g else "") + "</svg>")
-        if not CAL_READY:
-            title, text, cls, icon = ("Google Calendar", "Google Calendar isn't set up on this FitPlan yet "
-                                      "(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET).", "", "background:#F1F5F9;color:#5B6B82")
-        elif g:
-            when = (g.get("last_sync") or g["connected_at"])[:16].replace("T", " at ")
-            title = "Google Calendar connected"
-            text = (f"Last synced {when}. When your plan changes, the events update by themselves. "
-                    f"Workouts start at {time_label((get_profile(uid) or {}).get('workout_time'))} (change it in Profile).")
-            if g.get("last_error"):
-                text += " <b style='color:#B45309'>The last sync didn't work. Try Sync now.</b>"
-            cls, icon = "on", "background:#DCFCE7;color:#166534"
+    def conn_parts(uid, open_=None):
+        """The small calendar bar: which calendar is connected, and the chooser."""
+        c = cal_connection(uid)
+        u = get_user(uid) or {}
+        icon_ok = "background:#DCFCE7;color:#166534"
+        if not c:
+            title, sub, icon = ("Put your workouts in your calendar", "Pick one way: email invites (easiest), a calendar link"
+                                + (", or Google Calendar." if CAL_READY else "."), "background:#EFF6FF;color:#2563EB")
+        elif c["kind"] == "email":
+            title, sub, icon = ("Calendar by email", f"Invites go to {esc(c['email'])}. Changes update the same events"
+                                + (f" · last sent {c['last_sync'][11:16]}" if c.get("last_sync") else ""), icon_ok)
+        elif c["kind"] == "link":
+            title, sub, icon = ("Calendar link", "Your calendar app checks the link for changes by itself"
+                                + (f" · last read {c['last_sync'][5:16].replace('T', ' ')}" if c.get("last_sync") else ""), icon_ok)
         else:
-            title, text, cls, icon = ("Put your workouts in Google Calendar", "Each saved workout becomes an event with a "
-                                      "reminder 30 minutes before, in a separate &ldquo;FitPlan workouts&rdquo; calendar. "
-                                      "FitPlan can't see your other calendars.", "", "background:#EFF6FF;color:#2563EB")
-        bar = (f"<div class='gbar {cls}'><div class='gic' style='{icon}'>{cal_svg}</div><div style='flex:1;min-width:0'>"
-               f"<div class='gt'>{title}</div><div class='gs'>{text}</div></div></div>{note}")
-        url = google_signin_url(uid, base_url() + "/google/callback") if (CAL_READY and not g) else ""
-        return {cal_gbar: bar, cal_g_url: url, cal_g_connect: gr.update(visible=bool(CAL_READY and not g)),
-                cal_g_sync: gr.update(visible=bool(g)), cal_g_off: gr.update(visible=bool(g))}
+            title, sub, icon = ("Google Calendar", "Live: changes appear in seconds"
+                                + (f" · synced {c['last_sync'][11:16]}" if c.get("last_sync") else ""), icon_ok)
+        bar = (f"<div class='gbar {'on' if c else ''}'><div class='gic' style='{icon}'>&#128197;</div><div style='flex:1;min-width:0'>"
+               f"<div class='gt'>{title} <span class='cpill {'ok' if c else ''}'>{'&#9679; Connected' if c else 'Not connected'}</span>"
+               f"</div><div class='gs'>{sub}</div></div></div>")
+        out = {cal_conn_bar: bar, cal_conn_open: gr.update(value="Change" if c else "Connect a calendar",
+                                                             variant="secondary" if c else "primary"),
+               cal_conn_off: gr.update(visible=bool(c)), cal_conn_sync: gr.update(visible=bool(c and c["kind"] in ("email", "google"))),
+               cal_email: (c or {}).get("email") or u.get("email") or "", cal_link_box: link_html(uid)}
+        if open_ is not None:
+            out[cal_chooser] = gr.update(visible=open_)
+            if open_ and CAL_READY and not google_link(uid):
+                out[cal_g_url] = google_signin_url(uid, base_url() + "/google/callback")
+        return out
 
-    def calendar_page(uid, pid=None, idx=None, note=""):
-        return {**calendar_page_(uid, pid, idx, note), **google_parts(uid)}
+    def link_html(uid):
+        c = cal_connection(uid)
+        if not c or c["kind"] != "link":
+            return ""
+        url = f"{base_url()}/cal/{c['feed_token']}.ics"
+        web = "webcal://" + url.split("://", 1)[1]
+        g = "https://calendar.google.com/calendar/r?cid=" + urllib.parse.quote(web, safe="")
+        return (f"<div class='panel'><b>Your private calendar link</b><div class='mono' style='overflow-wrap:anywhere;margin:6px 0'>"
+                f"{esc(url)}</div><div style='display:flex;gap:10px;flex-wrap:wrap'><a class='lbtn' href='{esc(g)}' target='_blank'>"
+                f"Add to Google Calendar</a><a class='lbtn' href='{esc(web)}'>Add to Apple Calendar / Outlook</a></div>"
+                "<div class='mini' style='margin-top:6px'>Or copy the link into your calendar app (Google: Other calendars &rarr; "
+                "From URL). Anyone with this link can see your workout names and times, so keep it private.</div></div>")
+
+    def strip_parts(uid, pick, show_prev):
+        """Today and the next 6 days (plus the last 7 days), every day shown, rest days too."""
+        today, dm = today_for(uid), day_map(uid)
+        words = {"nop": "No plan", "rest": "Rest", "done": "Done \u2713", "missed": "Missed", "today": "To do today", "up": "Upcoming"}
+
+        def card(dd):
+            iso, hit = dd.isoformat(), dm.get(dd.isoformat())
+            d_ = hit[0]["days"][hit[1]] if hit else None
+            if not hit:
+                st, sess = "nop", "\u2014"
+            else:
+                sess = "Rest" if d_["rest"] else re.sub(r"[*]", "", d_["session"])
+                st = ("rest" if d_["rest"] else "done" if d_.get("checkin") else "missed" if dd < today
+                      else "today" if dd == today else "up")
+            top = "TODAY" if dd == today else "TOMORROW" if dd == today + timedelta(days=1) else "\u00a0"
+            return (f"{top}\n{dd:%a} {dd.day} {dd:%b}\n{sess}\n{words[st]}", iso), st
+        nxt = [card(today + timedelta(days=i)) for i in range(7)]
+        prv = [card(today - timedelta(days=7 - i)) for i in range(7)]
+        done = sum(1 for _, st in prv if st == "done")
+        missed = sum(1 for _, st in prv if st == "missed")
+        css = "<style>" + strip_css("cal_strip", [st for _, st in nxt], today_first=True) + strip_css("cal_prev", [st for _, st in prv]) + "</style>"
+        vals = {v for (_, v), _ in nxt}
+        return {cal_strip: gr.update(choices=[c for c, _ in nxt], value=pick if pick in vals else None),
+                cal_prev: gr.update(choices=[c for c, _ in prv], value=pick if pick not in vals else None),
+                cal_strip_css: css, cal_prev_col: gr.update(visible=bool(show_prev)),
+                cal_prev_btn: gr.update(value="Hide last 7 days" if show_prev else "\u2190 Last 7 days",
+                                        variant="primary" if show_prev else "secondary"),
+                cal_prev_head: f"<div class='prevhead'><b>Last 7 days</b><span>{done} done · {missed} missed</span></div>"}
+
+    def calendar_page(uid, pid=None, idx=None, note="", pick=None, show_prev=False, chooser=None):
+        today = today_for(uid)
+        if pid and idx not in (None, ""):
+            p_ = next((x for x in list_plans(uid) if x["plan_id"] == pid), None)
+            if p_:
+                pick = p_["days"][int(idx)]["date"]
+        pick = pick or today.isoformat()
+        hit = day_map(uid).get(pick)
+        if hit:
+            base = calendar_page_(uid, hit[0]["plan_id"], hit[1], note)
+            base[cal_save] = gr.update(visible=pick <= today.isoformat())
+            if pick > today.isoformat():
+                base[cal_msg] = note or box("okbox", "This day is still ahead. You can tick it off on the day.")
+        else:
+            base = {**show("calendar"), cal_day_box: gr.update(visible=False), cal_result: "", cal_rid: "",
+                    cal_share_box: gr.update(visible=False), cal_sh_manual: gr.update(visible=False),
+                    cal_msg: note or box("okbox", f"No plan covers {wshort(date.fromisoformat(pick))}. Ask your coach on the "
+                                         f"Dashboard, e.g. &ldquo;Plan from {short(date.fromisoformat(pick))}&rdquo;.")}
+        n = now_for(uid)
+        base[cal_head] = (f"<div class='h2'>My calendar</div><div class='sub'>Today: <b>{n:%a} {n.day} {n:%b %Y}</b> "
+                          f"({esc(user_tz(uid).replace('_', ' '))}). Tap a day to open it, tick what you did and save your day.</div>")
+        return {**base, **strip_parts(uid, pick, show_prev), **conn_parts(uid, chooser)}
 
     def calendar_page_(uid, pid=None, idx=None, note=""):
         plans = list_plans(uid)
@@ -4832,8 +5362,6 @@ with gr.Blocks(title="FitPlan") as demo:
         return calendar_page(uid, pid, idx, "" if rid else box("errbox", "Tick at least one exercise and save your day first."))
 
     nav_cal.click(lambda uid: calendar_page(uid), user, ALL)
-    cal_plan.change(lambda uid, pid: calendar_page(uid, pid), [user, cal_plan], ALL)
-    cal_day.change(lambda uid, pid, i: calendar_page(uid, pid, i), [user, cal_plan, cal_day], ALL)
     cal_save.click(calendar_save_day, [user, cal_plan, cal_day, cal_items, cal_sleep, cal_sore, cal_rpe, cal_rhr, cal_hrv], ALL)
     cal_sh_yes.click(lambda *a: calendar_share(*a[:4], True, *a[4:]),
                      [user, cal_plan, cal_day, cal_rid, cal_sh_title, cal_sh_ex, cal_sh_notes], ALL)
@@ -4842,31 +5370,68 @@ with gr.Blocks(title="FitPlan") as demo:
     cal_sh_manual.click(calendar_manual_share, [user, cal_plan, cal_day], ALL)
 
     def g_wait(url, uid):
-        return {cal_timer: gr.Timer(active=True), cal_gbar: gr.update(), cal_msg: box(
+        return {cal_timer: gr.Timer(active=True), cal_msg: box(
             "okbox", "A Google sign-in window opened. Choose your account and press <b>Allow</b>. This page updates by itself. "
             f"No window? <a href='{esc(url)}' target='_blank' rel='opener'>Open Google sign-in</a>.")}
 
     def g_check(uid):
         if not uid or not google_link(uid):
             return {cal_timer: gr.Timer(active=True)}
-        g = google_link(uid)
-        msg = ("Google Calendar connected. Your upcoming workouts are in the &ldquo;FitPlan workouts&rdquo; calendar."
-               if not g.get("last_error") else "Connected, but adding the workouts didn't work yet. Try Sync now.")
-        return {cal_timer: gr.Timer(active=False), cal_msg: box("okbox", msg), **google_parts(uid)}
+        with db() as conn:
+            conn.execute("DELETE FROM cal_conn WHERE user_id=?", (uid,))   # one calendar at a time
+        return {cal_timer: gr.Timer(active=False), cal_msg: box("okbox", "Google Calendar connected."), **conn_parts(uid, False)}
 
-    def g_sync(uid):
-        ok, m = calendar_sync(uid)
-        return {cal_msg: box("okbox" if ok else "errbox", esc(m)), **google_parts(uid)}
+    def conn_sync(uid):
+        c = cal_connection(uid)
+        m = email_calendar_sync(uid) if c and c["kind"] == "email" else (calendar_sync(uid)[1] if c else "Nothing connected.")
+        return {cal_msg: box("okbox", esc(m)), **conn_parts(uid)}
 
-    def g_off(uid):
-        ok, m = calendar_disconnect(uid)
-        return {cal_msg: box("okbox", esc(m)), cal_timer: gr.Timer(active=False), **google_parts(uid)}
+    def conn_off(uid):
+        return {cal_msg: box("okbox", esc(disconnect_calendar(uid))), cal_timer: gr.Timer(active=False), **conn_parts(uid, False)}
 
+    def conn_email(uid, email):
+        ok, m = connect_calendar(uid, "email", email)
+        return {cal_msg: box("okbox" if ok else "errbox", esc(m)), **conn_parts(uid, not ok)}
+
+    def conn_link(uid):
+        ok, m = connect_calendar(uid, "link")
+        return {cal_msg: box("okbox", esc(m)), **conn_parts(uid, True)}
+
+    def way_change(way):
+        k = CAL_WAY_KIND.get(way, "email")
+        return {cal_way_info: cal_way_html(way), cal_email_row: gr.update(visible=k == "email"),
+                cal_link_row: gr.update(visible=k == "link"), cal_google_row: gr.update(visible=k == "google")}
+
+    cal_conn_open.click(lambda uid: conn_parts(uid, True), user, ALL)
+    cal_conn_close.click(lambda: {cal_chooser: gr.update(visible=False)}, None, ALL)
+    cal_way.change(way_change, cal_way, ALL)
+    cal_email_go.click(conn_email, [user, cal_email], ALL)
+    cal_link_go.click(conn_link, user, ALL)
     cal_g_connect.click(g_wait, [cal_g_url, user], ALL,
                         js="(u, uid) => { if (u) { window.open(u, 'fitplan_google', 'width=520,height=720'); } return [u, uid]; }")
     cal_timer.tick(g_check, user, ALL)
-    cal_g_sync.click(g_sync, user, ALL)
-    cal_g_off.click(g_off, user, ALL)
+    cal_conn_sync.click(conn_sync, user, ALL)
+    cal_conn_off.click(conn_off, user, ALL)
+    cal_strip.input(lambda uid, v, sp: calendar_page(uid, pick=v, show_prev=sp), [user, cal_strip, cal_show_prev], ALL)
+    cal_prev.input(lambda uid, v, sp: calendar_page(uid, pick=v, show_prev=sp), [user, cal_prev, cal_show_prev], ALL)
+    cal_prev_btn.click(lambda uid, sp, a, b_: {cal_show_prev: not sp, **strip_parts(uid, a or b_, not sp)},
+                       [user, cal_show_prev, cal_strip, cal_prev], ALL)
+
+    # ----- Dashboard: calendar prompt and settings -----
+    def dash_cal_connect(uid):
+        u = get_user(uid) or {}
+        ok, m = connect_calendar(uid, "email", u.get("email"))
+        gr.Info(m)
+        return dash_extras(uid)
+
+    def dash_cal_skip(uid):
+        with db() as conn:
+            conn.execute("UPDATE users SET cal_prompted=1 WHERE user_id=?", (uid,))
+        return dash_extras(uid)
+
+    dash_cal_yes.click(dash_cal_connect, user, ALL)
+    dash_cal_no.click(dash_cal_skip, user, ALL)
+    dash_cal_btn.click(lambda uid: calendar_page(uid, chooser=not cal_connection(uid)), user, ALL)
 
     # ----- Progress -----
     def progress_page(uid, note=""):
