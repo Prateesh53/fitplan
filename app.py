@@ -1287,16 +1287,21 @@ def calendar_sync(uid):
         access = google_access_token(link["refresh_token"])
         cid = fitplan_calendar(uid, access)
         today = date.today().isoformat()
-        newest = {}
+        claimed, want = set(), {}                           # newest plan wins each date it covers
         for p_ in list_plans(uid):                          # newest first
-            if p_["week_end"] >= today and p_["week_start"] not in newest:
-                newest[p_["week_start"]] = p_
-        keep = {p_["plan_id"] for p_ in newest.values()}
+            if p_["week_end"] < today:
+                continue
+            for i, ev in plan_events(uid, p_):
+                d_ = p_["days"][i]["date"]
+                if d_ not in claimed:
+                    want[(p_["plan_id"], i)] = (p_, ev)
+            claimed |= {d["date"] for d in p_["days"]}
+        keep = {k[0] for k in want}
         with db() as conn:
             old = conn.execute("SELECT * FROM google_events WHERE user_id=?", (uid,)).fetchall()
         added = moved = removed = 0
-        for r in old:                                       # events of replaced plans come out
-            if r["plan_id"] not in keep:
+        for r in old:                                       # events of replaced days come out
+            if (r["plan_id"], r["day_idx"]) not in want:
                 try:
                     google_call("DELETE", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events/{r['event_id']}", token=access)
                 except RuntimeError:
@@ -1305,10 +1310,9 @@ def calendar_sync(uid):
                 with db() as conn:
                     conn.execute("DELETE FROM google_events WHERE user_id=? AND plan_id=? AND day_idx=?",
                                  (uid, r["plan_id"], r["day_idx"]))
-        have = {(r["plan_id"], r["day_idx"]): r["event_id"] for r in old if r["plan_id"] in keep}
-        for p_ in newest.values():
-            for i, ev in plan_events(uid, p_):
-                eid = have.get((p_["plan_id"], i))
+        have = {(r["plan_id"], r["day_idx"]): r["event_id"] for r in old if (r["plan_id"], r["day_idx"]) in want}
+        for (pid, i), (p_, ev) in want.items():
+                eid = have.get((pid, i))
                 if eid:
                     google_call("PATCH", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events/{eid}", token=access, body=ev)
                     moved += 1
@@ -1714,6 +1718,171 @@ class PlanState(TypedDict, total=False):
     coordinator_log: list          # NEW: every assignment and report-back the Coordinator made
     last_step: str                 # NEW: which agent just reported back to the Coordinator
     next_step: str                 # NEW: where the Coordinator sends the work next
+    plan_start: str                # NEW: first day of the plan (ISO date), from the Plan dates box or the message
+    plan_end: str                  # NEW: last day of the plan (ISO date)
+    plan_dates_note: str           # NEW: why the dates could not be used (past, too long...)
+
+
+# ==========================================================================
+# Cell 10b - Plan dates: which days the plan covers
+# ==========================================================================
+# > NEW. The member chooses the dates: in the "Plan dates" box, or in words ("plan from tomorrow for one
+# > week", "from next Monday", "2 Dec to 15 Dec", "one month from 1 December", "the next 10 days").
+# > This is read by CODE (no LLM), so it is the same every time and easy to test. Rules: a start date
+# > alone gives 7 days; a length alone starts tomorrow; an end date alone starts tomorrow; "next week" is
+# > next Monday to Sunday. A plan is 1 to 31 days, cannot start in the past or more than 60 days ahead.
+# > When a plan is wanted but no dates are given, the Coordinator ASKS the member instead of guessing.
+MONTHS = {m: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
+WEEKDAYS = [d.lower() for d in DAYS]
+NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fourteen": 14, "twenty": 20, "thirty": 30}
+MAX_PLAN_DAYS, MAX_DAYS_AHEAD = 31, 60
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+_DAY = r"(mon|tue|wed|thu|fri|sat|sun)(?:day|s|sday|nesday|r|rs|rsday|urday)?\b"
+DATE_PATTERNS = [
+    ("iso", re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")),
+    ("dm", re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}(?:\s+(\d{{4}}))?")),
+    ("md", re.compile(rf"\b{_MON}\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(\d{{4}}))?")),
+    ("slash", re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")),
+    ("rel", re.compile(r"\b(day after tomorrow|today|tomorrow)\b")),
+    ("wd", re.compile(rf"\b(?:(next|this|coming)\s+)?{_DAY}\b")),
+]
+
+
+def add_months(d, n=1):
+    m = d.month - 1 + n
+    y, m = d.year + m // 12, m % 12 + 1
+    for day in (d.day, 30, 29, 28):
+        try:
+            return d.replace(year=y, month=m, day=day)
+        except ValueError:
+            continue
+
+
+def _future_year(month, day, today):
+    """'2 Dec' means the next 2 December from today (this year, or next year if it has passed)."""
+    d = date(today.year, month, day)
+    return d if d >= today - timedelta(days=MAX_DAYS_AHEAD) else date(today.year + 1, month, day)
+
+
+def find_dates(text, today):
+    """Every date mentioned, in the order written: [(position, date, explicit_year)]."""
+    found, taken = [], []
+    for kind, pat in DATE_PATTERNS:
+        for m in pat.finditer(text):
+            if any(a < m.end() and m.start() < b for a, b in taken):
+                continue
+            try:
+                if kind == "iso":
+                    d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                elif kind == "dm":
+                    d = date(int(m.group(3)), MONTHS[m.group(2)[:3]], int(m.group(1))) if m.group(3) else \
+                        _future_year(MONTHS[m.group(2)[:3]], int(m.group(1)), today)
+                elif kind == "md":
+                    d = date(int(m.group(3)), MONTHS[m.group(1)[:3]], int(m.group(2))) if m.group(3) else \
+                        _future_year(MONTHS[m.group(1)[:3]], int(m.group(2)), today)
+                elif kind == "slash":                       # US style: month/day
+                    y = m.group(3)
+                    d = date((2000 + int(y)) if y and len(y) == 2 else int(y), int(m.group(1)), int(m.group(2))) if y else \
+                        _future_year(int(m.group(1)), int(m.group(2)), today)
+                elif kind == "rel":
+                    d = today + timedelta(days={"today": 0, "tomorrow": 1, "day after tomorrow": 2}[m.group(1)])
+                else:
+                    # a weekday counts as a date only in date words ("from Monday", "next Friday"), so
+                    # "I train Monday, Tuesday and Saturday" is read as training days, not as dates
+                    if not m.group(1) and not re.search(r"\b(from|starting|start|starts|beginning|begin|on|until|till|"
+                                                        r"til|to|through|thru|by|ending|after)\s+$", text[:m.start()]):
+                        continue
+                    wd = [w[:3] for w in WEEKDAYS].index(m.group(2))
+                    if m.group(1) == "next":                 # "next Friday" = the Friday of next week
+                        d = today + timedelta(days=7 - today.weekday() + wd)
+                    elif m.group(1) == "this":               # "this Friday" = this week's Friday (can be today)
+                        d = today + timedelta(days=(wd - today.weekday()) % 7)
+                    else:                                    # a bare "Monday" = the next Monday after today
+                        d = today + timedelta(days=((wd - today.weekday()) % 7) or 7)
+            except (ValueError, KeyError):
+                continue
+            found.append((m.start(), d))
+            taken.append((m.start(), m.end()))
+    return sorted(found)
+
+
+def find_length(text):
+    """'for 2 weeks', 'one month', 'next 10 days', '3-day' -> number of days (a month is a calendar month)."""
+    m = re.search(r"\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fourteen|twenty|thirty)"
+                  r"[\s-]*(day|days|week|weeks|month|months)\b(?!\s*(?:a|per|each|every)\s+(?:week|month))", text)
+    if not m:
+        if re.search(r"\b(fortnight)\b", text):
+            return ("days", 14)
+        return None
+    n = int(m.group(1)) if m.group(1).isdigit() else NUMBER_WORDS[m.group(1)]
+    unit = m.group(2).rstrip("s")
+    return ("months", n) if unit == "month" else ("days", n * (7 if unit == "week" else 1))
+
+
+def parse_plan_dates(text, today=None):
+    """The dates a plan should cover. Returns None (no dates given), {"error": ...}, or
+    {"start", "end", "days", "label"} with ISO dates."""
+    today = today or date.today()
+    t = " " + (text or "").lower().replace("’", "'") + " "
+    dates = find_dates(t, today)
+    length = find_length(t)
+    start = end = None
+    if dates:
+        if len(dates) >= 2:
+            start, end = dates[0][1], dates[1][1]
+        else:
+            pos, d = dates[0]
+            before = t[:pos]
+            if re.search(r"\b(until|till|til|to|through|thru|ending|ends|end on|up to|before)\s*(the\s+)?$", before):
+                start, end = today + timedelta(days=1), d
+            else:
+                start = d
+    if start is None and re.search(r"\bnext week\b", t):
+        start = today + timedelta(days=(7 - today.weekday()) or 7)
+        if not length and end is None:
+            end = start + timedelta(days=6)
+    if start is None and re.search(r"\bthis week\b", t):
+        start, end = today, today + timedelta(days=6 - today.weekday())
+    if start is None and (length or end):
+        start = today + timedelta(days=1)
+    if start is None:
+        return None
+    if end is None:
+        if length and length[0] == "months":
+            end = add_months(start, length[1]) - timedelta(days=1)
+        else:
+            end = start + timedelta(days=(length[1] if length else 7) - 1)
+    days = (end - start).days + 1
+    if start < today:
+        return {"error": f"{start:%a} {start.day} {start:%b %Y} is in the past. Pick today or a later date."}
+    if days < 1:
+        return {"error": "The end date is before the start date."}
+    if days > MAX_PLAN_DAYS:
+        return {"error": f"That is {days} days. A plan can be up to {MAX_PLAN_DAYS} days (about one month)."}
+    if (start - today).days > MAX_DAYS_AHEAD:
+        return {"error": f"A plan can start at most {MAX_DAYS_AHEAD} days from today."}
+    return {"start": start.isoformat(), "end": end.isoformat(), "days": days, "label": range_label(start, end)}
+
+
+def range_label(start, end):
+    s, e = (date.fromisoformat(x) if isinstance(x, str) else x for x in (start, end))
+    days = (e - s).days + 1
+    return f"{s:%a} {s.day} {s:%b} – {e:%a} {e.day} {e:%b %Y} ({days} day{'s' if days != 1 else ''})"
+
+
+def plan_dates_list(start, end):
+    s, e = date.fromisoformat(start), date.fromisoformat(end)
+    return [s + timedelta(days=i) for i in range((e - s).days + 1)]
+
+
+ASK_DATES = ("Which dates should your plan cover? Pick a start date and a length in the **Plan dates** box above, or "
+             "tell me in words, for example *\"plan from tomorrow for one week\"*, *\"plan from next Monday\"* or "
+             "*\"plan 2 Dec to 15 Dec\"*.")
+_demo_today = date(2026, 11, 30)
+print("Plan dates ready. Examples (today = Mon 30 Nov 2026):")
+for _t in ["Plan from tomorrow for one week", "Plan from 2 Dec to 15 Dec", "Plan my workouts"]:
+    print(f"   {_t!r:40} -> {parse_plan_dates(_t, _demo_today)}")
 
 
 # ==========================================================================
@@ -1775,7 +1944,16 @@ def understand_request(state: PlanState) -> PlanState:
          "this_week_notes": str(u.get("this_week_notes", "") or ""), "profile_updates": u.get("profile_updates", []) or []}
     print(f"  [understand_request] wants_plan={u['wants_plan']} question={u['asks_question']} topic={u['topic']} "
           f"pain={u['pain_or_injury']} updates={len(u['profile_updates'])}")
-    return {"understanding": u}
+    if state.get("plan_start") and state.get("plan_end"):          # chosen in the Plan dates box
+        got = parse_plan_dates(f"from {state['plan_start']} to {state['plan_end']}")
+    else:                                                          # read from the message (code, not the LLM)
+        got = parse_plan_dates(state["request"])
+    if got and "error" not in got:
+        print(f"  [plan_dates] {got['label']}")
+        return {"understanding": u, "plan_start": got["start"], "plan_end": got["end"], "plan_dates_note": ""}
+    note = got["error"] if got else ""
+    print(f"  [plan_dates] {'not usable: ' + note if note else 'no dates given'}")
+    return {"understanding": u, "plan_start": "", "plan_end": "", "plan_dates_note": note}
 
 
 def update_memory(state: PlanState) -> PlanState:
@@ -1978,7 +2156,7 @@ def progress_analyst(state: PlanState) -> PlanState:
 # > and the plan check in code makes sure it followed the tools and the profile.
 PLANNER_SYSTEM = """You are the Plan Coach in a two-agent gym coaching team.
 The Progress Checker has already analysed the member's training and handed you a ProgressReport.
-Write next week's training plan (Monday to Sunday).
+Write the training plan for exactly the dates listed in the brief (one table row per date, in order).
 
 Use your tools:
 - get_progression_targets for the weight of every lift the member already does.
@@ -1994,7 +2172,8 @@ Rules:
 
 Format:
 1. One line: "Readiness today: <score>/100 (<zone>) - <what you changed>".
-2. A markdown table: Day | Session | Exercises (sets x reps @ kg) | Report
+2. A markdown table: Date | Session | Exercises (sets x reps @ kg) | Report
+   The Date cell is the short date from the brief, e.g. "Tue 1 Dec". Days that are not training days are Rest.
 3. One line starting "Why this plan:" that mentions the goal and at least one number."""
 
 plan_tools = [get_progression_targets, search_exercises, search_library]
@@ -2020,7 +2199,7 @@ def plan_rows(plan_md):
         if not line.strip().startswith("|"):
             continue
         cells = [re.sub(r"<br\s*/?>", "; ", c, flags=re.I).strip() for c in line.strip().strip("|").split("|")]
-        if len(cells) >= 3 and not set(cells[0]) <= set("-: ") and cells[0].lower().strip("* ") != "day":
+        if len(cells) >= 3 and not set(cells[0]) <= set("-: ") and cells[0].lower().strip("* ") not in ("day", "date"):
             rows.append(cells + [""] * (4 - len(cells)))
     return rows
 
@@ -2078,7 +2257,9 @@ def planner(state: PlanState) -> PlanState:
                  f"Member details (shared with consent): {json.dumps(state.get('member') or {})}\n"
                  f"ProgressReport from the Progress Checker: {json.dumps(state.get('progress_report') or {})}\n"
                  f"Community workouts the member saved to their profile: {json.dumps(saved_for_planner(state))}\n"
-                 f"Notes for next week only: {state['understanding']['this_week_notes'] or 'none'}\n"
+                 f"Plan these dates ({len(plan_dates_list(state['plan_start'], state['plan_end']))} days): "
+                 f"{', '.join(f'{d:%a} {d.day} {d:%b}' for d in plan_dates_list(state['plan_start'], state['plan_end']))}\n"
+                 f"Notes for this plan only: {state['understanding']['this_week_notes'] or 'none'}\n"
                  f"Member's message: {state['request']}")
         new = [SystemMessage(PLANNER_SYSTEM), HumanMessage(brief)]
         msgs = new
@@ -2124,7 +2305,8 @@ MAX_REVISIONS = 2
 def human_approval(state: PlanState) -> PlanState:
     ans = interrupt({"kind": "plan", "question": "Save this plan to your calendar?", "athlete_id": state["athlete_id"],
                      "plan": state["plan"], "plan_check": state.get("plan_issues") or "passed",
-                     "report": state.get("progress_report") or {}})
+                     "report": state.get("progress_report") or {},
+                     "dates": range_label(state["plan_start"], state["plan_end"]) if state.get("plan_start") else ""})
     approved, feedback = bool(ans.get("approved")), str(ans.get("feedback", "") or "")
     print(f"  [human_approval] approved={approved}" + (f" feedback='{feedback}'" if feedback else ""))
     return {"approved": approved, "feedback": feedback}
@@ -2150,9 +2332,9 @@ def revise(state: PlanState) -> PlanState:
 def save_plan(state: PlanState) -> PlanState:
     CALENDAR[state["athlete_id"]] = {"saved_at": datetime.now().isoformat(timespec="seconds"), "plan": state["plan"]}
     store.put(("calendar", state["athlete_id"]), "next_week", CALENDAR[state["athlete_id"]])
-    rec = make_plan_record(state["plan"])                    # the 7 dated days the member checks off later
+    rec = make_plan_record(state["plan"], state.get("plan_start"), state.get("plan_end"))   # the dated days to check off
     gateway.private_put(("member", state["session_user"]), state["athlete_id"], "plans", rec["plan_id"], rec)
-    print(f"  [save_plan] plan {rec['plan_id']} for the week of {rec['week_start']} saved to My calendar")
+    print(f"  [save_plan] plan {rec['plan_id']} for {range_label(rec['week_start'], rec['week_end'])} saved to My calendar")
     if google_link(state["athlete_id"]):
         print(f"  [save_plan] Google Calendar connected: adding the workouts there in the background")
         calendar_sync_later(state["athlete_id"])
@@ -2228,26 +2410,35 @@ def next_monday(today=None):
     return t + timedelta(days=7 - t.weekday())
 
 
-def make_plan_record(plan_md, today=None):
-    """The approved plan as 7 dated days for next week."""
-    start = next_monday(today)
-    found = {}
-    for cells in plan_rows(plan_md):
-        i = next((k for k, d in enumerate(DAY_NAMES) if cells[0].lower().strip("* ").startswith(d[:3])), None)
-        if i is not None:
-            found[i] = cells
+def make_plan_record(plan_md, start=None, end=None, today=None):
+    """The approved plan as dated days. Without dates (older callers), next Monday to Sunday."""
+    if not start:
+        s0 = next_monday(today)
+        start, end = s0.isoformat(), (s0 + timedelta(days=6)).isoformat()
+    dates = plan_dates_list(start, end)
+    rows = plan_rows(plan_md)
+    def row_for(i, d):
+        key = f"{d.day} {d:%b}".lower()
+        for cells in rows:
+            c = re.sub(r"[*]", "", cells[0]).lower()
+            if re.search(rf"\b{key}\b", c) or d.isoformat() in c:
+                return cells
+        if len(rows) == len(dates):                       # same number of rows: take them in order
+            return rows[i]
+        if len(dates) <= 7:                               # a 7-day table that names weekdays only
+            return next((cells for cells in rows if cells[0].lower().strip("* ").startswith(f"{d:%a}".lower())), None)
+        return None
     days = []
-    for i, name in enumerate(DAYS):
-        cells = found.get(i)
+    for i, d in enumerate(dates):
+        cells = row_for(i, d)
         session, ex, report = (cells[1], cells[2], cells[3]) if cells else ("Rest", "", "")
         rest = (not cells) or bool(re.search(r"\b(rest|off)\b", session.lower())) or ex.strip() in ("", "-", "—")
         items = [] if rest else [parse_item(x) for x in re.split(r"\s*[;•·\n]\s*", ex) if x.strip() not in ("", "-", "—")]
-        days.append({"day": name, "date": (start + timedelta(days=i)).isoformat(), "session": session,
+        days.append({"day": f"{d:%A}", "date": d.isoformat(), "session": session,
                      "rest": rest, "items": items, "report": report, "checkin": None})
     now = datetime.now()
     return {"plan_id": f"plan-{now:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}", "saved_at": now.isoformat(timespec="seconds"),
-            "week_start": start.isoformat(), "week_end": (start + timedelta(days=6)).isoformat(),
-            "days": days, "plan_md": plan_md}
+            "week_start": start, "week_end": end, "days": days, "plan_md": plan_md}
 
 
 def list_plans(uid):
@@ -2420,7 +2611,7 @@ print("My calendar ready. Plan parsing example:", parse_item("Barbell Bench Pres
 # > Safety stays in code: pain or a medical condition always goes to the safety reply.
 AGENTS = {"progress_analyst": "Progress Checker", "planner": "Plan Coach", "coach_answer": "Coach",
           "safety_response": "Safety reply", "acknowledge": "Profile update", "starter_setup": "Starter week",
-          "human_approval": "Member approval", "finalize": "Finish"}
+          "human_approval": "Member approval", "finalize": "Finish", "ask_dates": "Ask for the plan dates"}
 ASSIGNABLE = ["coach_answer", "progress_analyst", "planner", "acknowledge"]
 
 COORDINATOR_PROMPT = """You are the Coordinator of FitPlan, a team of AI agents that help a gym member.
@@ -2476,6 +2667,10 @@ def plan_work(state):
     if not has_history and "progress_analyst" in steps:
         steps = [("starter_setup" if x == "progress_analyst" else x) for x in steps if not (x == "progress_analyst" and "planner" not in steps)]
         why += " (no workouts logged yet, so a starter week replaces the review)"
+    if "planner" in steps and not state.get("plan_start"):         # a plan, but no usable dates: ask, don't guess
+        steps = [x for x in steps if x not in ("progress_analyst", "starter_setup", "planner")] + ["ask_dates"]
+        why = ("the member wants a plan but " + (state.get("plan_dates_note") or "gave no dates") +
+               ", so the Coordinator asks which dates before any agent works")
     return steps or ["acknowledge"], why or "matches the request", by
 
 
@@ -2508,6 +2703,13 @@ def coordinator(state: PlanState) -> PlanState:
         team_log(state, "Report back", note)
         if last == "revise":
             order = ["planner"] + list(order)
+    if order and order[0] == "ask_dates":                            # ask the member which dates to plan
+        note = state.get("plan_dates_note")
+        ask = (f"I can't use those dates: {note}\n\n" if note else "") + ASK_DATES
+        prev = state.get("reply") or ""
+        upd = {"reply": (prev + "\n\n---\n\n" + ask) if prev else ask, "status": "needs_dates"}
+        print(f"  [coordinator] asks the member for the plan dates")
+        order = list(order[1:])
     if order:
         nxt, rest = order[0], list(order[1:])
         if nxt == "planner" and last in ("progress_analyst", "starter_setup"):
@@ -2910,6 +3112,9 @@ DASH_CSS = """
 .dots i:nth-child(2){animation-delay:.2s} .dots i:nth-child(3){animation-delay:.4s}
 .hand {flex:0 1 140px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; font-size:13px; font-weight:700; text-align:center}
 .team2.three .acard {flex:1 1 230px; min-width:0} .team2.three .hand {flex:0 0 64px; font-size:12px}
+.datebox {background:#F8FAFF !important; border:1px solid #DBE5FB !important; border-radius:14px !important; padding:12px 14px !important}
+.dbhead {display:flex; gap:10px; align-items:baseline; flex-wrap:wrap} .dbhead b {font-size:16px} .dbhead span {font-size:13px; color:#5B6B82}
+.dbrange {font-size:15px; color:#334155; padding:10px 0} .dbrange.err {color:#B91C1C; font-weight:600}
 .acard.skip {opacity:.5} .st.skip {background:#F1F5F9; color:#475569}
 .jobtag {font-size:12.5px; font-weight:700; color:#1E3A8A} .jobtag.off {color:#8A97AB}
 .cobar {display:flex; align-items:center; gap:14px; flex-wrap:wrap; background:#EEF2FF; border:1px solid #C7D2FE;
@@ -2968,7 +3173,7 @@ def greet_html(uid):
     last = f"{h['sessions_completed']} of {h['sessions_planned']}" if h.get("has_history") else "—"
     saved = "Yes" if store.get(("calendar", uid), "next_week") else "Not yet"
     return (f"<div class='greet'><div class='hello'><h1>{hello}, {esc(prof.get('display_name', ''))}</h1>"
-            "<p>Your AI team is ready. Ask for next week's plan and watch them work it out together.</p></div>"
+            "<p>Your AI team is ready. Pick your plan dates below, or just ask, and watch them work it out together.</p></div>"
             f"<div class='tile'>{ring}<div><div class='k'>Rest score today</div><div class='s'>{words}</div></div></div>"
             f"<div class='tile'><div><div class='s'>Last week</div><div class='k' style='font-size:20px'>{last}</div>"
             f"<div class='s'>Plan saved this week: <b>{saved}</b></div></div></div></div>")
@@ -3050,7 +3255,7 @@ def report_html(rep):
             f"<div style='font-size:14px;color:#334155'>{esc(rep.get('summary', ''))}</div><ul style='padding-left:18px'>{items}</ul></div>")
 
 
-def plan_html(plan_md, status, feedback=""):
+def plan_html(plan_md, status, feedback="", dates=""):
     if not plan_md:
         return ""
     rows = plan_rows(plan_md)
@@ -3070,7 +3275,7 @@ def plan_html(plan_md, status, feedback=""):
           if feedback else "")
     return (f"<div class='panel' style='border:2px solid {'#16A34A' if status == 'saved' else '#F5D48A'}'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px'>"
-            f"<h3 style='margin:0'>Your plan for next week</h3><span class='pstatus {st[0]}'>{st[1]}</span></div>"
+            f"<h3 style='margin:0'>Your plan{': ' + esc(dates) if dates else ''}</h3><span class='pstatus {st[0]}'>{st[1]}</span></div>"
             f"<div style='color:#B45309;font-size:13.5px;margin-bottom:10px'>{esc(ready)}</div>{fb}<div class='days'>{cards}</div>"
             + (f"<div class='why'><b>Why this plan:</b> {esc(why)}</div>" if why else "") + "</div>")
 
@@ -3353,6 +3558,8 @@ def data_table(uid, which):
                             "scrambled · cannot be read back",
                             f"Connected {g['connected_at'][:10]}" if g else "Not connected", u.get("created_at")]],
                           columns=["Member ID", "Username", "Email", "Email verified", "Password", "Google Calendar", "Joined"])
+        if not CAL_READY:
+            df = df.drop(columns=["Google Calendar"])
         tech = "fitplan_users.db → SELECT user_id, username, email, created_at FROM users WHERE user_id = ?\npassword: PBKDF2-SHA256, 200,000 rounds, random salt"
     elif which == "My profile":
         p = get_profile(uid) or {}
@@ -3423,7 +3630,7 @@ ZONE_COL = {"green": "#16A34A", "yellow": "#D97706", "red": "#DC2626", None: "#9
 def plan_label(p):
     a, b_ = date.fromisoformat(p["week_start"]), date.fromisoformat(p["week_end"])
     done = sum(1 for d in p["days"] if d.get("checkin"))
-    return f"Week of {a:%d %b} to {b_:%d %b %Y}  ·  {done} of {sum(1 for d in p['days'] if not d['rest'])} days checked"
+    return f"{a:%a %d %b} to {b_:%a %d %b %Y}  ·  {done} of {sum(1 for d in p['days'] if not d['rest'])} days checked"
 
 
 def day_label(d):
@@ -3774,7 +3981,7 @@ with gr.Blocks(title="FitPlan") as demo:
             p_pref = gr.Textbox(label="Exercises you'd like to avoid or prefer (optional)", placeholder="e.g. No back squats, I prefer the hack squat")
             p_watch = gr.Radio(["Yes", "No"], label="Do you wear a fitness watch?", value="No", elem_classes="choice",
                                info="With a watch, your coach also uses heart rate to judge how rested you are.")
-            with gr.Row():
+            with gr.Row(visible=CAL_READY):
                 p_time = gr.Dropdown([(time_label(t), t) for t in WORKOUT_TIMES], value=DEFAULT_TIME, label="Usual workout time",
                                      info="Used for your Google Calendar events and reminders.")
                 p_tz = gr.Dropdown(TIMEZONES, value=DEFAULT_TZ, label="Time zone")
@@ -3808,12 +4015,26 @@ with gr.Blocks(title="FitPlan") as demo:
         home_html = gr.HTML("")
         with gr.Group():
             with gr.Row():
-                ask = gr.Textbox(placeholder="Ask your coach, e.g. Plan my next week", show_label=False, scale=5)
-                ask_btn = gr.Button("Plan my week", variant="primary", elem_classes="big", scale=1, min_width=160)
+                ask = gr.Textbox(placeholder="Ask your coach, e.g. Plan from 2 Dec to 15 Dec, or Give me a meal plan",
+                                 show_label=False, scale=5)
+                ask_btn = gr.Button("Send", variant="primary", elem_classes="big", scale=1, min_width=160)
+        with gr.Column(elem_classes="datebox"):
+            gr.HTML("<div class='dbhead'><b>Plan dates</b><span>Pick when your plan starts and how long it runs. "
+                    "Or just type it, e.g. &ldquo;plan from tomorrow for one week&rdquo;. Up to one month.</span></div>")
+            with gr.Row(equal_height=False):
+                dt_quick = gr.Radio(["Tomorrow", "Next Monday", "Pick a date"], value="Next Monday", label="Start",
+                                    elem_classes="choice", scale=3)
+                dt_start = gr.DateTime(label="Start date", include_time=False, type="string", scale=2, elem_id="dt_start")
+                dt_len = gr.Radio(["1 week", "2 weeks", "1 month", "Pick an end date"], value="1 week", label="How long",
+                                  elem_classes="choice", scale=4)
+                dt_end = gr.DateTime(label="End date", include_time=False, type="string", scale=2, visible=False, elem_id="dt_end")
+            with gr.Row(equal_height=True):
+                dt_range = gr.HTML("")
+                dt_go = gr.Button("Plan these dates", variant="primary", scale=0, min_width=220)
         with gr.Row():
             gr.HTML("<div class='tip' style='text-align:left;padding-top:10px'>Try:</div>")
-            ex1 = gr.Button("Plan my next week", size="sm", scale=0, min_width=170)
-            ex2 = gr.Button("Make my sessions 45 minutes", size="sm", scale=0, min_width=230)
+            ex1 = gr.Button("Plan from tomorrow for 1 week", size="sm", scale=0, min_width=240)
+            ex2 = gr.Button("Plan the next 2 weeks", size="sm", scale=0, min_width=190)
             ex3 = gr.Button("How am I progressing?", size="sm", scale=0, min_width=190)
             ex4 = gr.Button("Give me a meal plan", size="sm", scale=0, min_width=180)
             new_chat = gr.Button("Start a new conversation", size="sm", scale=0, min_width=210)
@@ -3848,7 +4069,7 @@ with gr.Blocks(title="FitPlan") as demo:
     with gr.Column(visible=False) as cal_view:
         gr.HTML("<div class='h2'>My calendar</div><div class='sub'>Your saved plans. Pick a day, tick what you did, and save "
                 "your day. FitPlan works out your rest score, and your Progress Checker can suggest sharing the workout.</div>")
-        with gr.Row(equal_height=True):
+        with gr.Row(equal_height=True, visible=CAL_READY):          # only when Google Calendar is set up
             cal_gbar = gr.HTML("")
             cal_g_connect = gr.Button("Connect Google Calendar", variant="primary", scale=0, min_width=240, visible=False)
             cal_g_sync = gr.Button("Sync now", scale=0, min_width=120, visible=False)
@@ -4018,7 +4239,7 @@ with gr.Blocks(title="FitPlan") as demo:
         return {team: team_html(d["checker"][0], d["coach"][0], d["checker"][1], d["coach"][1], d["handed"],
                                 d.get("co"), d.get("order"), d.get("qa")),
                 feed_box: feed_html(d["feed"], show_tech), report_box: report_html(d["report"]),
-                plan_box: plan_html(d["plan"], d["status"], d.get("feedback", "")), reply_box: reply,
+                plan_box: plan_html(d["plan"], d["status"], d.get("feedback", ""), d.get("dates", "")), reply_box: reply,
                 decide_row: gr.update(visible=bool(paused_plan)), changes_row: gr.update(visible=False),
                 share_box: share_html(d["share"]), share_row: gr.update(visible=bool(d["share"])),
                 home_html: greet_html(uid), dash: d, sample_row: gr.update(visible=not has_history(uid))}
@@ -4079,6 +4300,7 @@ with gr.Blocks(title="FitPlan") as demo:
                     p = upd[0].value
                     if p["kind"] == "plan":
                         d["plan"], d["status"] = p["plan"], "pending"
+                        d["dates"] = p.get("dates") or d.get("dates", "")
                         d["report"] = p.get("report") or d["report"]
                         d["coach"] = ("done", "Plan ready for you to review")
                         add(d, "Plan ready. Waiting for your OK before saving", "You", "wait", "interrupt() at human_approval")
@@ -4125,6 +4347,8 @@ with gr.Blocks(title="FitPlan") as demo:
                     if nxt in ("finalize", "human_approval"):
                         d["co"] = ("done", "All jobs finished. Waiting for your OK" if nxt == "human_approval"
                                    else "All jobs finished. Result sent to you", d["co"][2])
+                    if upd.get("status") == "needs_dates":
+                        d["co"] = ("done", "Asked you which dates to plan", d["co"][2])
                     if upd.get("reply"):
                         d["reply"] = upd["reply"]
                     if upd.get("status") == "reviewed":
@@ -4163,13 +4387,16 @@ with gr.Blocks(title="FitPlan") as demo:
             yield render(d, uid, show_tech)
         yield render(d, uid, show_tech)
 
-    def on_ask(msg_, uid, show_tech):
-        msg_ = (msg_ or "").strip() or "Plan my next week"
+    def on_ask(msg_, uid, show_tech, dates=None):
+        msg_ = (msg_ or "").strip() or "Plan my workouts"
         tid = f"ui-{uuid.uuid4().hex[:6]}"
         d = fresh_dash()
         add(d, f"You asked: \u201c{msg_}\u201d", "You", "done", f"thread_id={tid}")
         yield {**render(d, uid, show_tech), thread: tid, ask: ""}
-        for out in stream_graph(uid, tid, {"session_user": uid, "athlete_id": uid, "request": msg_, "revisions": 0}, d, show_tech):
+        payload = {"session_user": uid, "athlete_id": uid, "request": msg_, "revisions": 0, "plan_start": "", "plan_end": ""}
+        if dates:                                    # chosen in the Plan dates box
+            payload.update(plan_start=dates[0], plan_end=dates[1])
+        for out in stream_graph(uid, tid, payload, d, show_tech):
             yield out
 
     def on_decide(approved, feedback, uid, tid, d, show_tech):
@@ -4193,7 +4420,10 @@ with gr.Blocks(title="FitPlan") as demo:
 
     def go_dashboard(uid):
         d = fresh_dash()
-        return {**show("home"), **render(d, uid, False), other_page: gr.update(visible=False), top: topbar(uid)}
+        nm = next_monday().isoformat()
+        return {**show("home"), **render(d, uid, False), other_page: gr.update(visible=False), top: topbar(uid),
+                dt_quick: "Next Monday", dt_start: nm, dt_len: "1 week", dt_end: gr.update(visible=False, value=None),
+                dt_range: range_html("Next Monday", nm, "1 week", None)}
 
     def go_dashboard_resume(uid, tid):
         """Back to the dashboard. If a plan is still waiting for approval, it is reloaded from the checkpoint file."""
@@ -4203,12 +4433,15 @@ with gr.Blocks(title="FitPlan") as demo:
             if st.next and st.values.get("athlete_id") == uid:
                 v = st.values
                 d.update(report=v.get("progress_report") or {}, plan=v.get("plan", ""), handed=True,
+                         dates=range_label(v["plan_start"], v["plan_end"]) if v.get("plan_start") else "",
                          status="pending" if "human_approval" in st.next else v.get("status", ""),
                          checker=("done", "Report finished and handed over"), coach=("done", "Plan ready for you to review"))
                 if "approve_share" in st.next and v.get("share_rid"):
                     d["share"] = gateway._get(v["share_rid"])
                 add(d, "Reloaded your conversation from the saved file", "FitPlan", "done", f"app.get_state(thread_id={tid})")
-        return {**show("home"), **render(d, uid, False), top: topbar(uid)}
+        nm = next_monday().isoformat()
+        return {**show("home"), **render(d, uid, False), top: topbar(uid), dt_quick: "Next Monday", dt_start: nm,
+                dt_len: "1 week", dt_end: gr.update(visible=False, value=None), dt_range: range_html("Next Monday", nm, "1 week", None)}
 
     # --- sign in ---
     def verify_screen(uid, note=""):
@@ -4345,7 +4578,7 @@ with gr.Blocks(title="FitPlan") as demo:
                                       step1, step2, step3, p_steps, p_msg, p_summary, saved_html, home_html,
                                       p_name, p_dob, p_sex, p_units, p_h, p_w, p_goal, p_level, p_days, p_min,
                                       p_eq, p_split, p_pref, p_watch, p_consent, p_share,
-                                      dash, thread, ask, team, reply_box, feed_box, report_box, plan_box,
+                                      dash, thread, ask, team, reply_box, dt_quick, dt_start, dt_len, dt_end, dt_range, feed_box, report_box, plan_box,
                                       decide_row, changes_row, fb, share_box, share_row, other_page,
                                       app_nav, nav_dash, nav_comm, nav_priv, nav_data, nav_cal, nav_prog, nav_prof, sample_row,
                                       cal_rid, cal_plan, cal_week, cal_day, cal_day_box, cal_day_head, cal_items, cal_sleep,
@@ -4407,8 +4640,66 @@ with gr.Blocks(title="FitPlan") as demo:
                           dash: {}, thread: ""}, None, ALL)
     for ev in [ask.submit, ask_btn.click]:
         ev(on_ask, [ask, user, tech], ALL)
-    ex1.click(lambda uid, t: (yield from on_ask("Plan my next week", uid, t)), [user, tech], ALL)
-    ex2.click(lambda uid, t: (yield from on_ask("Make my sessions 45 minutes", uid, t)), [user, tech], ALL)
+    ex1.click(lambda uid, t: (yield from on_ask("Plan from tomorrow for 1 week", uid, t)), [user, tech], ALL)
+    ex2.click(lambda uid, t: (yield from on_ask("Plan the next 2 weeks", uid, t)), [user, tech], ALL)
+
+    # ----- Plan dates box -----
+    def date_range(quick, start, length, end):
+        """(start ISO, end ISO, message) from the Plan dates box, checked by the same rules as typed dates."""
+        today = date.today()
+        if quick == "Tomorrow":
+            s_ = today + timedelta(days=1)
+        elif quick == "Next Monday":
+            s_ = next_monday(today)
+        else:
+            try:
+                s_ = date.fromisoformat(str(start or "")[:10])
+            except ValueError:
+                return "", "", "Pick a start date."
+        if length == "Pick an end date":
+            try:
+                e_ = date.fromisoformat(str(end or "")[:10])
+            except ValueError:
+                return s_.isoformat(), "", "Pick an end date."
+        elif length == "1 month":
+            e_ = add_months(s_, 1) - timedelta(days=1)
+        else:
+            e_ = s_ + timedelta(days=(14 if length == "2 weeks" else 7) - 1)
+        got = parse_plan_dates(f"from {s_.isoformat()} to {e_.isoformat()}")
+        if not got or "error" in got:
+            return s_.isoformat(), e_.isoformat(), (got or {}).get("error", "Pick the dates again.")
+        return got["start"], got["end"], ""
+
+    def range_html(quick, start, length, end):
+        s_, e_, err = date_range(quick, start, length, end)
+        if err:
+            return f"<div class='dbrange err'>{esc(err)}</div>"
+        return f"<div class='dbrange'>Your plan: <b>{esc(range_label(s_, e_))}</b></div>"
+
+    def on_quick(quick, start, length, end):
+        s_ = {"Tomorrow": date.today() + timedelta(days=1), "Next Monday": next_monday()}.get(quick)
+        new_start = s_.isoformat() if s_ else start
+        return {dt_start: new_start, dt_range: range_html(quick, new_start, length, end)}
+
+    def on_len(quick, start, length, end):
+        s_, e_, _ = date_range(quick, start, "1 week", None)
+        return {dt_end: gr.update(visible=length == "Pick an end date", value=end or e_),
+                dt_range: range_html(quick, start, length, end or e_)}
+
+    def on_plan_dates(quick, start, length, end, uid, show_tech):
+        s_, e_, err = date_range(quick, start, length, end)
+        if err:
+            yield {dt_range: f"<div class='dbrange err'>{esc(err)}</div>"}
+            return
+        yield from on_ask(f"Plan my workouts for {range_label(s_, e_)}", uid, show_tech, (s_, e_))
+
+    dt_quick.change(on_quick, [dt_quick, dt_start, dt_len, dt_end], ALL)
+    dt_start.change(lambda q, s_, l, e: {dt_quick: "Pick a date" if q != "Pick a date" and s_ and str(s_)[:10] not in (
+        (date.today() + timedelta(days=1)).isoformat(), next_monday().isoformat()) else gr.update(),
+        dt_range: range_html("Pick a date", s_, l, e)}, [dt_quick, dt_start, dt_len, dt_end], ALL)
+    dt_len.change(on_len, [dt_quick, dt_start, dt_len, dt_end], ALL)
+    dt_end.change(lambda q, s_, l, e: {dt_range: range_html(q, s_, l, e)}, [dt_quick, dt_start, dt_len, dt_end], ALL)
+    dt_go.click(on_plan_dates, [dt_quick, dt_start, dt_len, dt_end, user, tech], ALL)
     ex3.click(lambda uid, t: (yield from on_ask("How am I progressing?", uid, t)), [user, tech], ALL)
     ex4.click(lambda uid, t: (yield from on_ask("Can you give me a simple meal plan for my goal?", uid, t)), [user, tech], ALL)
     new_chat.click(lambda uid: render(fresh_dash(), uid, False) | {thread: ""}, user, ALL)
