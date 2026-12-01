@@ -1718,7 +1718,7 @@ class PlanState(TypedDict, total=False):
     coordinator_log: list          # NEW: every assignment and report-back the Coordinator made
     last_step: str                 # NEW: which agent just reported back to the Coordinator
     next_step: str                 # NEW: where the Coordinator sends the work next
-    plan_start: str                # NEW: first day of the plan (ISO date), from the Plan dates box or the message
+    plan_start: str                # NEW: first day of the plan (ISO date), from the message (or given by the app)
     plan_end: str                  # NEW: last day of the plan (ISO date)
     plan_dates_note: str           # NEW: why the dates could not be used (past, too long...)
 
@@ -1726,9 +1726,10 @@ class PlanState(TypedDict, total=False):
 # ==========================================================================
 # Cell 10b - Plan dates: which days the plan covers
 # ==========================================================================
-# > NEW. The member chooses the dates: in the "Plan dates" box, or in words ("plan from tomorrow for one
-# > week", "from next Monday", "2 Dec to 15 Dec", "one month from 1 December", "the next 10 days").
-# > This is read by CODE (no LLM), so it is the same every time and easy to test. Rules: a start date
+# > NEW. The member says the dates in the message ("plan from tomorrow for one week", "from next Monday",
+# > "2 Dec to 15 Dec", "one month from 1 December", "the next 10 days"). CODE reads them first, so the
+# > common phrasings work the same every time; wording the code does not know is read by the LLM and then
+# > checked by the same code rules. Rules: a start date
 # > alone gives 7 days; a length alone starts tomorrow; an end date alone starts tomorrow; "next week" is
 # > next Monday to Sunday. A plan is 1 to 31 days, cannot start in the past or more than 60 days ahead.
 # > When a plan is wanted but no dates are given, the Coordinator ASKS the member instead of guessing.
@@ -1876,9 +1877,13 @@ def plan_dates_list(start, end):
     return [s + timedelta(days=i) for i in range((e - s).days + 1)]
 
 
-ASK_DATES = ("Which dates should your plan cover? Pick a start date and a length in the **Plan dates** box above, or "
-             "tell me in words, for example *\"plan from tomorrow for one week\"*, *\"plan from next Monday\"* or "
-             "*\"plan 2 Dec to 15 Dec\"*.")
+ASK_DATES = ("Sure! Which dates should your plan cover? Just reply with them, for example *from tomorrow for one week*, "
+             "*from next Monday*, *2 Dec to 15 Dec* or *for one month*. A plan can be up to one month.")
+
+
+def follow_up_request(previous, answer):
+    """The member answers the date question: the answer is read together with the earlier request."""
+    return f"{previous.rstrip()} {answer.strip()}"
 _demo_today = date(2026, 11, 30)
 print("Plan dates ready. Examples (today = Mon 30 Nov 2026):")
 for _t in ["Plan from tomorrow for one week", "Plan from 2 Dec to 15 Dec", "Plan my workouts"]:
@@ -1904,12 +1909,14 @@ def load_memory(state: PlanState) -> PlanState:
 UNDERSTAND_PROMPT = """
 You read one message from a gym member to their training coach.
 
+Today is {today}.
 Profile already stored: {profile}
 Message: {request}
 
 Return JSON only, no code fence:
 {{"wants_plan": true, "asks_question": false, "topic": "training", "pain_or_injury": false,
-  "this_week_notes": "", "profile_updates": [{{"key": "...", "value": "..."}}]}}
+  "this_week_notes": "", "profile_updates": [{{"key": "...", "value": "..."}}],
+  "plan_start": "", "plan_end": ""}}
 
 Rules:
 - wants_plan: true if they ask for a training plan, a change to one, or how they are progressing.
@@ -1921,6 +1928,9 @@ Rules:
 - profile_updates: lasting facts the member stated about themselves, using ONLY these keys:
   goal, training_days, split, equipment, session_minutes, experience_level, exercise_preferences, plan_format.
   If they correct a stored fact, give the new full value. Never put health details here.
+- plan_start, plan_end: the first and last date (YYYY-MM-DD) the plan should cover, if the message says when
+  it starts, ends or how long it runs ("from tomorrow", "for two weeks", "2 Dec to 15 Dec"). A start with no
+  length means 7 days. Leave both empty when the message gives no dates. Training days are NOT plan dates.
 """
 
 
@@ -1938,16 +1948,22 @@ def parse_json(text):
 
 def understand_request(state: PlanState) -> PlanState:
     profile = {k: v["value"] for k, v in state.get("memories", {}).items()}
-    u = parse_json(llm.invoke(UNDERSTAND_PROMPT.format(profile=json.dumps(profile), request=state["request"])).content)
+    u = parse_json(llm.invoke(UNDERSTAND_PROMPT.format(profile=json.dumps(profile), request=state["request"],
+                                                       today=f"{date.today():%A %d %B %Y}")).content)
+    llm_dates = (str(u.get("plan_start") or ""), str(u.get("plan_end") or ""))
     u = {"wants_plan": bool(u.get("wants_plan", True)), "pain_or_injury": bool(u.get("pain_or_injury", False)),
          "asks_question": bool(u.get("asks_question", False)), "topic": str(u.get("topic") or "training"),
          "this_week_notes": str(u.get("this_week_notes", "") or ""), "profile_updates": u.get("profile_updates", []) or []}
     print(f"  [understand_request] wants_plan={u['wants_plan']} question={u['asks_question']} topic={u['topic']} "
           f"pain={u['pain_or_injury']} updates={len(u['profile_updates'])}")
-    if state.get("plan_start") and state.get("plan_end"):          # chosen in the Plan dates box
+    if state.get("plan_start") and state.get("plan_end"):          # dates given directly by the app
         got = parse_plan_dates(f"from {state['plan_start']} to {state['plan_end']}")
-    else:                                                          # read from the message (code, not the LLM)
+    else:                                                          # read from the message: code first
         got = parse_plan_dates(state["request"])
+        if got is None and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", x) for x in llm_dates):
+            got = parse_plan_dates(f"from {llm_dates[0]} to {llm_dates[1]}")       # wording the code did not know
+            if got and "error" not in got:
+                print("  [plan_dates] dates read by the LLM and checked by the same code rules")
     if got and "error" not in got:
         print(f"  [plan_dates] {got['label']}")
         return {"understanding": u, "plan_start": got["start"], "plan_end": got["end"], "plan_dates_note": ""}
@@ -3112,9 +3128,6 @@ DASH_CSS = """
 .dots i:nth-child(2){animation-delay:.2s} .dots i:nth-child(3){animation-delay:.4s}
 .hand {flex:0 1 140px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; font-size:13px; font-weight:700; text-align:center}
 .team2.three .acard {flex:1 1 230px; min-width:0} .team2.three .hand {flex:0 0 64px; font-size:12px}
-.datebox {background:#F8FAFF !important; border:1px solid #DBE5FB !important; border-radius:14px !important; padding:12px 14px !important}
-.dbhead {display:flex; gap:10px; align-items:baseline; flex-wrap:wrap} .dbhead b {font-size:16px} .dbhead span {font-size:13px; color:#5B6B82}
-.dbrange {font-size:15px; color:#334155; padding:10px 0} .dbrange.err {color:#B91C1C; font-weight:600}
 .acard.skip {opacity:.5} .st.skip {background:#F1F5F9; color:#475569}
 .jobtag {font-size:12.5px; font-weight:700; color:#1E3A8A} .jobtag.off {color:#8A97AB}
 .cobar {display:flex; align-items:center; gap:14px; flex-wrap:wrap; background:#EEF2FF; border:1px solid #C7D2FE;
@@ -3173,7 +3186,7 @@ def greet_html(uid):
     last = f"{h['sessions_completed']} of {h['sessions_planned']}" if h.get("has_history") else "—"
     saved = "Yes" if store.get(("calendar", uid), "next_week") else "Not yet"
     return (f"<div class='greet'><div class='hello'><h1>{hello}, {esc(prof.get('display_name', ''))}</h1>"
-            "<p>Your AI team is ready. Pick your plan dates below, or just ask, and watch them work it out together.</p></div>"
+            "<p>Your AI team is ready. Just ask, e.g. <i>plan from tomorrow for one week</i>, and watch them work it out together.</p></div>"
             f"<div class='tile'>{ring}<div><div class='k'>Rest score today</div><div class='s'>{words}</div></div></div>"
             f"<div class='tile'><div><div class='s'>Last week</div><div class='k' style='font-size:20px'>{last}</div>"
             f"<div class='s'>Plan saved this week: <b>{saved}</b></div></div></div></div>")
@@ -4015,22 +4028,9 @@ with gr.Blocks(title="FitPlan") as demo:
         home_html = gr.HTML("")
         with gr.Group():
             with gr.Row():
-                ask = gr.Textbox(placeholder="Ask your coach, e.g. Plan from 2 Dec to 15 Dec, or Give me a meal plan",
+                ask = gr.Textbox(placeholder="Ask your coach, e.g. Plan from tomorrow for one week, or Give me a meal plan",
                                  show_label=False, scale=5)
                 ask_btn = gr.Button("Send", variant="primary", elem_classes="big", scale=1, min_width=160)
-        with gr.Column(elem_classes="datebox"):
-            gr.HTML("<div class='dbhead'><b>Plan dates</b><span>Pick when your plan starts and how long it runs. "
-                    "Or just type it, e.g. &ldquo;plan from tomorrow for one week&rdquo;. Up to one month.</span></div>")
-            with gr.Row(equal_height=False):
-                dt_quick = gr.Radio(["Tomorrow", "Next Monday", "Pick a date"], value="Next Monday", label="Start",
-                                    elem_classes="choice", scale=3)
-                dt_start = gr.DateTime(label="Start date", include_time=False, type="string", scale=2, elem_id="dt_start")
-                dt_len = gr.Radio(["1 week", "2 weeks", "1 month", "Pick an end date"], value="1 week", label="How long",
-                                  elem_classes="choice", scale=4)
-                dt_end = gr.DateTime(label="End date", include_time=False, type="string", scale=2, visible=False, elem_id="dt_end")
-            with gr.Row(equal_height=True):
-                dt_range = gr.HTML("")
-                dt_go = gr.Button("Plan these dates", variant="primary", scale=0, min_width=220)
         with gr.Row():
             gr.HTML("<div class='tip' style='text-align:left;padding-top:10px'>Try:</div>")
             ex1 = gr.Button("Plan from tomorrow for 1 week", size="sm", scale=0, min_width=240)
@@ -4349,6 +4349,7 @@ with gr.Blocks(title="FitPlan") as demo:
                                    else "All jobs finished. Result sent to you", d["co"][2])
                     if upd.get("status") == "needs_dates":
                         d["co"] = ("done", "Asked you which dates to plan", d["co"][2])
+                        d["status"] = "needs_dates"
                     if upd.get("reply"):
                         d["reply"] = upd["reply"]
                     if upd.get("status") == "reviewed":
@@ -4387,14 +4388,17 @@ with gr.Blocks(title="FitPlan") as demo:
             yield render(d, uid, show_tech)
         yield render(d, uid, show_tech)
 
-    def on_ask(msg_, uid, show_tech, dates=None):
+    def on_ask(msg_, uid, show_tech, dates=None, prev=None):
         msg_ = (msg_ or "").strip() or "Plan my workouts"
+        if prev and prev.get("status") == "needs_dates" and prev.get("asked") and parse_plan_dates(msg_) is not None:
+            msg_ = follow_up_request(prev["asked"], msg_)              # the answer to "which dates?"
         tid = f"ui-{uuid.uuid4().hex[:6]}"
         d = fresh_dash()
+        d["asked"] = msg_
         add(d, f"You asked: \u201c{msg_}\u201d", "You", "done", f"thread_id={tid}")
         yield {**render(d, uid, show_tech), thread: tid, ask: ""}
         payload = {"session_user": uid, "athlete_id": uid, "request": msg_, "revisions": 0, "plan_start": "", "plan_end": ""}
-        if dates:                                    # chosen in the Plan dates box
+        if dates:                                    # dates given directly by the app
             payload.update(plan_start=dates[0], plan_end=dates[1])
         for out in stream_graph(uid, tid, payload, d, show_tech):
             yield out
@@ -4420,10 +4424,7 @@ with gr.Blocks(title="FitPlan") as demo:
 
     def go_dashboard(uid):
         d = fresh_dash()
-        nm = next_monday().isoformat()
-        return {**show("home"), **render(d, uid, False), other_page: gr.update(visible=False), top: topbar(uid),
-                dt_quick: "Next Monday", dt_start: nm, dt_len: "1 week", dt_end: gr.update(visible=False, value=None),
-                dt_range: range_html("Next Monday", nm, "1 week", None)}
+        return {**show("home"), **render(d, uid, False), other_page: gr.update(visible=False), top: topbar(uid)}
 
     def go_dashboard_resume(uid, tid):
         """Back to the dashboard. If a plan is still waiting for approval, it is reloaded from the checkpoint file."""
@@ -4439,9 +4440,7 @@ with gr.Blocks(title="FitPlan") as demo:
                 if "approve_share" in st.next and v.get("share_rid"):
                     d["share"] = gateway._get(v["share_rid"])
                 add(d, "Reloaded your conversation from the saved file", "FitPlan", "done", f"app.get_state(thread_id={tid})")
-        nm = next_monday().isoformat()
-        return {**show("home"), **render(d, uid, False), top: topbar(uid), dt_quick: "Next Monday", dt_start: nm,
-                dt_len: "1 week", dt_end: gr.update(visible=False, value=None), dt_range: range_html("Next Monday", nm, "1 week", None)}
+        return {**show("home"), **render(d, uid, False), top: topbar(uid)}
 
     # --- sign in ---
     def verify_screen(uid, note=""):
@@ -4578,7 +4577,7 @@ with gr.Blocks(title="FitPlan") as demo:
                                       step1, step2, step3, p_steps, p_msg, p_summary, saved_html, home_html,
                                       p_name, p_dob, p_sex, p_units, p_h, p_w, p_goal, p_level, p_days, p_min,
                                       p_eq, p_split, p_pref, p_watch, p_consent, p_share,
-                                      dash, thread, ask, team, reply_box, dt_quick, dt_start, dt_len, dt_end, dt_range, feed_box, report_box, plan_box,
+                                      dash, thread, ask, team, reply_box, feed_box, report_box, plan_box,
                                       decide_row, changes_row, fb, share_box, share_row, other_page,
                                       app_nav, nav_dash, nav_comm, nav_priv, nav_data, nav_cal, nav_prog, nav_prof, sample_row,
                                       cal_rid, cal_plan, cal_week, cal_day, cal_day_box, cal_day_head, cal_items, cal_sleep,
@@ -4639,67 +4638,10 @@ with gr.Blocks(title="FitPlan") as demo:
     logout.click(lambda: {**show("signin"), user: None, top: topbar(), si_pw: "", si_msg: "", si_note: "",
                           dash: {}, thread: ""}, None, ALL)
     for ev in [ask.submit, ask_btn.click]:
-        ev(on_ask, [ask, user, tech], ALL)
+        ev(lambda m, uid, t, d: (yield from on_ask(m, uid, t, prev=d)), [ask, user, tech, dash], ALL)
     ex1.click(lambda uid, t: (yield from on_ask("Plan from tomorrow for 1 week", uid, t)), [user, tech], ALL)
     ex2.click(lambda uid, t: (yield from on_ask("Plan the next 2 weeks", uid, t)), [user, tech], ALL)
 
-    # ----- Plan dates box -----
-    def date_range(quick, start, length, end):
-        """(start ISO, end ISO, message) from the Plan dates box, checked by the same rules as typed dates."""
-        today = date.today()
-        if quick == "Tomorrow":
-            s_ = today + timedelta(days=1)
-        elif quick == "Next Monday":
-            s_ = next_monday(today)
-        else:
-            try:
-                s_ = date.fromisoformat(str(start or "")[:10])
-            except ValueError:
-                return "", "", "Pick a start date."
-        if length == "Pick an end date":
-            try:
-                e_ = date.fromisoformat(str(end or "")[:10])
-            except ValueError:
-                return s_.isoformat(), "", "Pick an end date."
-        elif length == "1 month":
-            e_ = add_months(s_, 1) - timedelta(days=1)
-        else:
-            e_ = s_ + timedelta(days=(14 if length == "2 weeks" else 7) - 1)
-        got = parse_plan_dates(f"from {s_.isoformat()} to {e_.isoformat()}")
-        if not got or "error" in got:
-            return s_.isoformat(), e_.isoformat(), (got or {}).get("error", "Pick the dates again.")
-        return got["start"], got["end"], ""
-
-    def range_html(quick, start, length, end):
-        s_, e_, err = date_range(quick, start, length, end)
-        if err:
-            return f"<div class='dbrange err'>{esc(err)}</div>"
-        return f"<div class='dbrange'>Your plan: <b>{esc(range_label(s_, e_))}</b></div>"
-
-    def on_quick(quick, start, length, end):
-        s_ = {"Tomorrow": date.today() + timedelta(days=1), "Next Monday": next_monday()}.get(quick)
-        new_start = s_.isoformat() if s_ else start
-        return {dt_start: new_start, dt_range: range_html(quick, new_start, length, end)}
-
-    def on_len(quick, start, length, end):
-        s_, e_, _ = date_range(quick, start, "1 week", None)
-        return {dt_end: gr.update(visible=length == "Pick an end date", value=end or e_),
-                dt_range: range_html(quick, start, length, end or e_)}
-
-    def on_plan_dates(quick, start, length, end, uid, show_tech):
-        s_, e_, err = date_range(quick, start, length, end)
-        if err:
-            yield {dt_range: f"<div class='dbrange err'>{esc(err)}</div>"}
-            return
-        yield from on_ask(f"Plan my workouts for {range_label(s_, e_)}", uid, show_tech, (s_, e_))
-
-    dt_quick.change(on_quick, [dt_quick, dt_start, dt_len, dt_end], ALL)
-    dt_start.change(lambda q, s_, l, e: {dt_quick: "Pick a date" if q != "Pick a date" and s_ and str(s_)[:10] not in (
-        (date.today() + timedelta(days=1)).isoformat(), next_monday().isoformat()) else gr.update(),
-        dt_range: range_html("Pick a date", s_, l, e)}, [dt_quick, dt_start, dt_len, dt_end], ALL)
-    dt_len.change(on_len, [dt_quick, dt_start, dt_len, dt_end], ALL)
-    dt_end.change(lambda q, s_, l, e: {dt_range: range_html(q, s_, l, e)}, [dt_quick, dt_start, dt_len, dt_end], ALL)
-    dt_go.click(on_plan_dates, [dt_quick, dt_start, dt_len, dt_end, user, tech], ALL)
     ex3.click(lambda uid, t: (yield from on_ask("How am I progressing?", uid, t)), [user, tech], ALL)
     ex4.click(lambda uid, t: (yield from on_ask("Can you give me a simple meal plan for my goal?", uid, t)), [user, tech], ALL)
     new_chat.click(lambda uid: render(fresh_dash(), uid, False) | {thread: ""}, user, ALL)
