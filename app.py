@@ -17,6 +17,7 @@ import sqlite3
 import hashlib
 import secrets
 import contextlib
+import threading
 from datetime import datetime, date
 from typing import TypedDict, Annotated, Literal
 
@@ -72,18 +73,28 @@ class ModelUnavailable(Exception):
     pass
 
 
+class ToolFailure(Exception):
+    pass
+
+
 FAIL_MESSAGE = ("Sorry, the AI service did not respond, so nothing was changed or saved. "
                 "Please try again in a minute.")
 
 
 SIMULATE = {"model_down": False, "bad_output": set()}
 MODEL_TRIES = 2
+SIM_LOCAL = threading.local()
+DEMO = {}
+
+
+def sim_flag(name):
+    return bool((getattr(SIM_LOCAL, "flags", None) or {}).get(name))
 
 
 def llm_call(model, prompt, site=""):
-    if SIMULATE["model_down"]:
+    if SIMULATE["model_down"] or sim_flag("model_down"):
         raise ModelUnavailable(f"simulated failure: the AI service did not respond ({site})")
-    if site in SIMULATE["bad_output"]:
+    if site in SIMULATE["bad_output"] or (site == "coordinator" and sim_flag("bad_output")):
         return AIMessage(content="sorry, I cannot do that {not json")
     last = None
     for attempt in range(MODEL_TRIES):
@@ -131,7 +142,6 @@ CHECKPOINT_DB = os.path.join(DATA_DIR, "fitplan_checkpoints.db")
 
 import shutil
 import tempfile
-import threading
 import atexit
 
 BACKUP_REPO = os.environ.get("FITPLAN_BACKUP_REPO", "").strip()
@@ -376,6 +386,8 @@ def _with_weeks(df):
 @tool
 def get_training_history(athlete_id: str) -> dict:
     """Summarise an athlete's last training week from the gym log."""
+    if sim_flag("tool_fail"):
+        raise ToolFailure("simulated failure: the training history could not be read")
     log = pd.read_csv(LOG_PATH)
     df = log[log["athlete_id"] == athlete_id]
     if df.empty:
@@ -469,7 +481,7 @@ def get_recovery_status(athlete_id: str) -> dict:
     hrv_b, rhr_b = _num(base["hrv_ms"].mean()), _num(base["resting_hr"].mean())
     score = readiness_score(today, hrv_b, rhr_b)
     raw_zone = "green" if score >= 67 else "yellow" if score >= 34 else "red"
-    age = (member_today(athlete_id) - date.fromisoformat(str(today["date"]))).days
+    age = (member_today(athlete_id) - date.fromisoformat(str(today["date"]))).days + (4 if sim_flag("stale") else 0)
     conflicts = recovery_conflicts(today, hrv_b, rhr_b)
     if age > STALE_AFTER_DAYS:
         trust, zone = "out of date", SAFER_ZONE[raw_zone] if raw_zone == "green" else raw_zone
@@ -1427,7 +1439,9 @@ def day_map(uid):
     out = {}
     for p_ in list_plans(uid):
         for i, d in enumerate(p_["days"]):
-            out.setdefault(d["date"], (p_, i))
+            cur = out.get(d["date"])
+            if cur is None or (d.get("checkin") and not cur[0]["days"][cur[1]].get("checkin")):
+                out[d["date"]] = (p_, i)
     return out
 
 
@@ -1475,6 +1489,7 @@ def email_calendar_sync(uid):
     with db() as conn:
         sent = {r["day"]: dict(r) for r in conn.execute("SELECT * FROM cal_email_events WHERE user_id=?", (uid,))}
     new = upd = cancelled = 0
+    changed_days = []
     for day, (p_, i) in sorted(want.items()):
         d = p_["days"][i]
         fp = hashlib.sha256(json.dumps([d["session"], [it["label"] for it in d["items"]],
@@ -1493,6 +1508,7 @@ def email_calendar_sync(uid):
                 conn.execute("INSERT OR REPLACE INTO cal_email_events VALUES (?,?,?,?)", (uid, day, seq, fp))
             upd += bool(old)
             new += not old
+            changed_days.append(day)
     for day, old in sent.items():
         if day >= today and day not in want:
             ics = ics_calendar([ics_vevent(uid, day, None, old["seq"] + 1, "CANCELLED", attendee=c["email"])], "CANCEL")
@@ -1505,7 +1521,8 @@ def email_calendar_sync(uid):
                     conn.execute("DELETE FROM cal_email_events WHERE user_id=? AND day=?", (uid, day))
     with db() as conn:
         conn.execute("UPDATE cal_conn SET last_sync=? WHERE user_id=?", (now_for(uid).isoformat(timespec="seconds"), uid))
-    print(f"  [calendar] email invites for {uid}: {new} new, {upd} updated, {cancelled} cancelled")
+    print(f"  [calendar] email invites for {uid}: {new} new, {upd} updated, {cancelled} cancelled"
+          + (f" ({', '.join(changed_days)})" if changed_days and upd else ""))
     return (f"{new} new and {upd} updated workout invite(s) sent to {c['email']}." if new or upd
             else "Your calendar already has every workout.") + (f" {cancelled} removed." if cancelled else "")
 
@@ -2045,6 +2062,9 @@ class PlanState(TypedDict, total=False):
     date_answer: str
     today: str
     run_id: str
+    scope_answer: str
+    scope_ask: dict
+    sim: dict
     replan_request: bool
     replan: dict
     replan_changes: list
@@ -2273,6 +2293,70 @@ for _t in ["Plan from tomorrow for one week", "Plan from 2 Dec to 15 Dec", "Plan
     print(f"   {_t!r:40} -> {parse_plan_dates(_t, _demo_today)}")
 
 
+
+CHANGE_WORDS = re.compile(r"\b(add|more|extra|update|change|swap|replace|heavier|harder|lighter|easier|shorter|longer|"
+                          r"increase|reduce|modify|adjust|edit)\b", re.I)
+NEW_PLAN_WORDS = re.compile(r"\b(plan (from|the next|for)|for \d+ (days?|weeks?)|next \d+ (days?|weeks?)|"
+                            r"(one|two|three|a) (week|month)|new plan|month)\b", re.I)
+SCOPE_TODAY = re.compile(r"\b(today|tonight|this session|right now|now)\b", re.I)
+SCOPE_UPCOMING = re.compile(r"\b(upcoming|coming days|next days|rest of (the|this) week|remaining|following days|future days|"
+                            r"other days|later days|this week)\b", re.I)
+SCOPE_BOTH = re.compile(r"\b(both|all days|every day|whole plan|entire plan)\b", re.I)
+OWN_QUESTION = re.compile(r"\b(what('s| is| are| was)|how (much|many|did|was|long)|when|which|show me|did i|have i)\b", re.I)
+OWN_TOPIC = re.compile(r"\b(workout|plan|session|lift(ed)?|bench|squat|deadlift|press|row|check-?in|tomorrow|today|"
+                       r"yesterday|this week|last week|weights?|reps?|sets?)\b", re.I)
+
+
+def is_own_question(text):
+    t = text or ""
+    return bool(OWN_QUESTION.search(t) and OWN_TOPIC.search(t) and not CHANGE_WORDS.search(t)
+                and not NEW_PLAN_WORDS.search(t) and not re.search(r"\bprogress", t, re.I))
+
+
+def clock(iso):
+    try:
+        return f"{datetime.fromisoformat(iso):%-I:%M %p}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def change_kind(text):
+    t = (text or "").lower()
+    if re.search(r"\b(lighter|easier|shorter|reduce|less)\b", t):
+        return "lighter"
+    if re.search(r"\b(heavier|harder)\b", t):
+        return "heavier"
+    if re.search(r"\b(swap|replace)\b", t):
+        return "swap"
+    if re.search(r"\b(add|more|extra|longer|increase)\b", t):
+        return "add"
+    return "other"
+
+
+def scope_of(text):
+    t = text or ""
+    if SCOPE_BOTH.search(t):
+        return "both"
+    has_today, has_up = bool(SCOPE_TODAY.search(t)), bool(SCOPE_UPCOMING.search(t))
+    if has_today and has_up:
+        if re.search(r"\b(did|done|finished|completed|already)\b[^.]*\btoday\b|\btoday\b[^.]*\b(did|done|finished|completed)\b", t, re.I) \
+                and not re.search(r"\b(add|more|extra)\b[^.]*\b(for|to) today\b", t, re.I):
+            return "upcoming"
+        return "both"
+    if has_up:
+        return "upcoming"
+    if has_today:
+        if re.search(r"\b(did|done|finished|completed|already)\b", t, re.I) and not re.search(r"\b(for|to|in) today\b", t, re.I):
+            return "unclear"
+        return "today"
+    wd = [d for d in DAYS if re.search(rf"\b{d[:3]}[a-z]*\b", t, re.I)]
+    if re.search(r"\btomorrow\b", t, re.I):
+        return "tomorrow"
+    if wd:
+        return "day:" + ",".join(wd)
+    return "unclear"
+
+
 # ==========================================================================
 # Cell 11 - Nodes 1-3: load memory, understand the request, update memory
 # ==========================================================================
@@ -2286,6 +2370,8 @@ def load_memory(state: PlanState) -> PlanState:
     return {"memories": mems, "member": member_details(uid), "plan": "", "status": "", "reply": "",
             "plan_issues": [], "plan_fixes": 0, "progress_report": {}, "share_rid": "", "share_status": "",
             "work_order": None, "coordinator_log": [], "last_step": "", "next_step": "",
+            "scope_ask": {}, "replan_changes": [], "library_check": [],
+            **({} if state.get("replan_request") else {"replan": {}}),
             "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)]}
 
 
@@ -2350,6 +2436,21 @@ def understand_request(state: PlanState) -> PlanState:
     u = {"wants_plan": bool(u.get("wants_plan", True)), "pain_or_injury": bool(u.get("pain_or_injury", False)),
          "asks_question": bool(u.get("asks_question", False)), "topic": str(u.get("topic") or "training"),
          "this_week_notes": str(u.get("this_week_notes", "") or ""), "profile_updates": u.get("profile_updates", []) or []}
+    if not u["pain_or_injury"]:
+        ch = plan_change(state["athlete_id"], state["request"], today, state.get("scope_answer", ""))
+        if ch and "ask" in ch:
+            u.update(wants_plan=True, asks_question=False)
+            print(f"  [understand_request] change request, scope unclear -> ask ({ch['ask']['kind']})")
+            return {"understanding": u, "scope_ask": ch["ask"], "replan": {}, "plan_start": "", "plan_end": "",
+                    "plan_dates_note": {}, "plan_offer": {}}
+        if ch:
+            base = gateway.private_get(("member", state["session_user"]), state["athlete_id"], "plans", ch["plan_id"])
+            u.update(wants_plan=True, asks_question=False)
+            print(f"  [understand_request] change request: {ch['kind']} for {ch['scope']} -> {', '.join(ch['dates'])}")
+            return {"understanding": u, "scope_ask": {}, "replan": ch, "plan_start": base["week_start"],
+                    "plan_end": base["week_end"], "plan_dates_note": {}, "plan_offer": {}}
+        if is_own_question(state["request"]):
+            u.update(asks_question=True, wants_plan=False)
     print(f"  [understand_request] wants_plan={u['wants_plan']} question={u['asks_question']} topic={u['topic']} "
           f"pain={u['pain_or_injury']} updates={len(u['profile_updates'])}")
     if state.get("plan_start") and state.get("plan_end"):
@@ -2425,6 +2526,8 @@ What you know about the member (use it to personalise):
 Profile: {profile}
 Body details (only if the member allowed it): {member}
 Training last week: {training}
+Saved plan and check-ins (last 7 and next 7 days): {plan}
+Lifts (first and last logged weight, next target): {lifts}
 
 Rules:
 - You may answer about nutrition and meal plans, protein, hydration, sleep, recovery, warm-ups, technique,
@@ -2436,6 +2539,8 @@ Rules:
   that a doctor or registered dietitian should guide this, and keep any tips general.
 - If the question is not about fitness, food, sleep or health habits, reply in one sentence that you are a
   fitness coach and suggest what you can help with.
+- If the question is about the member's own plan, workouts, lifts or check-ins, answer ONLY from the saved plan,
+  check-ins and lifts above, give the dates and numbers, and say so if the data does not contain the answer.
 - Answer ONLY the question. Never write a training plan, a weekly schedule or a workout table, even if the
   message also asks for one: the Plan Coach writes the plan separately.
 - End with one short line offering a related next step in FitPlan (for example, planning next week).
@@ -2449,10 +2554,46 @@ def coach_answer(state: PlanState) -> PlanState:
     with contextlib.redirect_stdout(io.StringIO()):
         h = get_training_history.invoke({"athlete_id": uid})
     training = {k: h.get(k) for k in ["sessions_planned", "sessions_completed", "volume_last_week_kg"]} if h.get("has_history") else "none logged"
+    plan_ctx, lifts, sources = own_data(uid, state_today(state))
     text = llm_call(llm, COACH_PROMPT.format(profile=json.dumps(profile), member=json.dumps(state.get("member") or {}),
-                                          training=json.dumps(training), question=state["request"]), "coach_answer").content
+                                          training=json.dumps(training), plan=json.dumps(plan_ctx), lifts=json.dumps(lifts),
+                                          question=state["request"]), "coach_answer").content
+    if is_own_question(state["request"]) and sources:
+        text = text.strip() + "\n\n*Sources: " + " · ".join(sources) + "*"
     print(f"  [coach_answer] topic={state['understanding'].get('topic')} -> answered ({len(text.split())} words), nothing stored")
     return {"status": "answered", "route": "coach_answer", "reply": text.strip(), "last_step": "coach_answer"}
+
+
+def own_data(uid, today):
+    plan, sources = [], []
+    dm = day_map(uid)
+    lo, hi = (today - timedelta(days=7)).isoformat(), (today + timedelta(days=7)).isoformat()
+    for day in sorted(d for d in dm if lo <= d <= hi):
+        p_, i = dm[day]
+        d = p_["days"][i]
+        ck = d.get("checkin") or {}
+        plan.append({"date": f"{date.fromisoformat(day):%a %d %b}", "session": d["session"],
+                     "exercises": [it["label"] for it in d["items"]],
+                     "check_in": (f"{ck['done']} of {ck['total']} done at {clock(ck.get('saved_at'))}, rest score {ck.get('readiness')}"
+                                  if ck else None)})
+    if plan:
+        sources.append("saved plan")
+    cks = [(d, dm[d][0]["days"][dm[d][1]]["checkin"]) for d in sorted(dm) if dm[d][0]["days"][dm[d][1]].get("checkin") and d <= today.isoformat()]
+    if cks:
+        d, ck = cks[-1]
+        sources.append(f"check-in {date.fromisoformat(d):%a %-d %b} {clock(ck.get('saved_at'))}")
+    log = pd.read_csv(LOG_PATH)
+    df = log[(log["athlete_id"] == uid) & (log["completed"].astype(str) == "True")].sort_values("date")
+    lifts = {}
+    if not df.empty:
+        with contextlib.redirect_stdout(io.StringIO()):
+            targets = {t["exercise"]: t["next_kg"] for t in get_progression_targets.invoke({"athlete_id": uid})}
+        for ex, g in df.groupby("exercise"):
+            lifts[ex] = {"first": f"{g['weight_kg'].iloc[0]:g} kg on {g['date'].iloc[0]}",
+                         "last": f"{g['weight_kg'].iloc[-1]:g} kg on {g['date'].iloc[-1]}", "next_target_kg": targets.get(ex)}
+        sources.append(f"workout log {date.fromisoformat(df['date'].iloc[0]):%-d %b} – {date.fromisoformat(df['date'].iloc[-1]):%-d %b}")
+        sources.append("progression targets")
+    return plan, lifts, sources
 
 
 def starter_setup(state: PlanState) -> PlanState:
@@ -2520,7 +2661,16 @@ def steady_session(uid):
 def progress_analyst(state: PlanState) -> PlanState:
     uid = state["athlete_id"]
     actor = ("progress_analyst", state["session_user"])
-    history = get_training_history.invoke({"athlete_id": uid})
+    try:
+        history = get_training_history.invoke({"athlete_id": uid})
+        tool_note = ""
+    except Exception as e:
+        print(f"  [progress_analyst] tool failed: get_training_history ({e}) -> continuing without it")
+        trace(uid, "Progress Checker", f"Tool failed: training history ({type(e).__name__})",
+              "continued with recovery and targets only", kind="error")
+        history = {"has_history": False, "sessions_planned": 0, "sessions_completed": 0, "missed_sessions": [],
+                   "volume_last_week_kg": None, "volume_change_pct": None}
+        tool_note = "Training history could not be read today, so the plan keeps last week's volume."
     recovery = get_recovery_status.invoke({"athlete_id": uid})
     targets = get_progression_targets.invoke({"athlete_id": uid})
     print(f"  [progress_analyst] tools: get_training_history, get_recovery_status, get_progression_targets "
@@ -2536,12 +2686,14 @@ def progress_analyst(state: PlanState) -> PlanState:
             "steady_session": steady}
     rep = parse_json(llm_call(llm, ANALYST_PROMPT.format(data=json.dumps(data)), "progress_analyst").content)
     findings = [f for f in rep.get("findings", []) if isinstance(f, dict) and f.get("finding")]
+    if tool_note:
+        findings = [{"id": "R0", "topic": "Missing data", "finding": tool_note, "action": "keep volume as last week"}] + findings
     if not findings:
         print("  [progress_analyst] model output not usable -> code-built report")
         findings = [{"id": f"R{i + 1}", "topic": t["exercise"], "finding": t["reason"], "action": f"use {t['next_kg']} kg"}
                     for i, t in enumerate(targets[:5])]
     report = {"summary": rep.get("summary") or "Here is how last week went.",
-              "adherence": f"{history['sessions_completed']}/{history['sessions_planned']}",
+              "adherence": f"{history.get('sessions_completed', 0)}/{history.get('sessions_planned', 0)}",
               "volume_change_pct": history.get("volume_change_pct"), "readiness": recovery.get("readiness"),
               "zone": recovery.get("zone"), "findings": findings[:6], "version": 1,
               "evidence": {"checkin_date": recovery.get("date"), "trust": recovery.get("trust"),
@@ -2670,9 +2822,18 @@ def planner(state: PlanState) -> PlanState:
         extra["library_check"] = library_check(state["athlete_id"], state.get("recovery") or {})
         plan_dates = ([date.fromisoformat(x) for x in rp["dates"]] if rp.get("dates")
                       else plan_dates_list(state['plan_start'], state['plan_end']))
-        replan_note = (f"REPLAN after a new check-in ({rp['reason']}). The member already approved a plan; rewrite ONLY "
-                       f"these dates with a lighter session that suits today's recovery. Other days stay as they are.\n"
-                       if rp.get("dates") else "")
+        if rp.get("mode") == "change":
+            app_ = [f"{date.fromisoformat(x):%a} {date.fromisoformat(x).day} {date.fromisoformat(x):%b}" for x in rp.get("append_dates", [])]
+            replan_note = (f"CHANGE REQUEST on the saved plan. The member wrote: \"{rp['request']}\". Change ONLY the dates "
+                           "listed below; every other day stays as it is.\n"
+                           + (f"For {', '.join(app_)}: the member already trained or keeps today's session; write ONLY 2 or 3 "
+                              "EXTRA exercises for that row (they are added to the existing session).\n" if app_ else "")
+                           + ("Keep the extra work light (RPE 6 or lower) because of today's recovery.\n" if rp.get("light") else ""))
+        elif rp.get("dates"):
+            replan_note = (f"REPLAN after a new check-in ({rp['reason']}). The member already approved a plan; rewrite ONLY "
+                           f"these dates with a lighter session that suits today's recovery. Other days stay as they are.\n")
+        else:
+            replan_note = ""
         brief = (f"Member id: {state['athlete_id']}\n"
                  f"Long-term profile (memory): {json.dumps(profile)}\n"
                  f"Member details (shared with consent): {json.dumps(state.get('member') or {})}\n"
@@ -2697,7 +2858,8 @@ def planner(state: PlanState) -> PlanState:
     plan_md = reply.content
     if rp.get("dates"):
         old = gateway.private_get(("planner", state["session_user"]), state["athlete_id"], "plans", rp["plan_id"])
-        plan_md, changes = merge_replan(old["plan_md"], reply.content, rp["dates"])
+        plan_md, changes = merge_replan(old["plan_md"], reply.content, rp["dates"], rp.get("mode", "checkin"),
+                                        rp.get("append_dates") or [], rp.get("kind", ""))
         extra["replan_changes"] = changes
         print(f"  [planner] replanned {len(changes)} day(s); the other days are unchanged")
     profile = {k: v["value"] for k, v in state.get("memories", {}).items()}
@@ -2782,19 +2944,40 @@ def save_plan(state: PlanState) -> PlanState:
     rep_ = state.get("progress_report") or {}
     rec.update(version=1, base_id=rec["plan_id"], status="active", run_id=state.get("run_id", ""),
                evidence={**(rep_.get("evidence") or {}), "findings": [f.get("id") for f in rep_.get("findings", [])]},
-               library_check=mark_library_use(state.get("library_check"), rec))
+               findings=[{k: f.get(k) for k in ("id", "topic", "finding", "action")} for f in rep_.get("findings", [])],
+               library_check=mark_library_use(state.get("library_check"), rec),
+               approved_at=now_for(uid).isoformat(timespec="seconds"))
     rp = state.get("replan") or {}
     if rp.get("dates"):
         old = gateway.private_get(me, uid, "plans", rp["plan_id"])
         by_date = {d["date"]: d for d in old["days"]}
-        for d in rec["days"]:
-            if by_date.get(d["date"], {}).get("checkin"):
-                d["checkin"] = by_date[d["date"]]["checkin"]
+        for i, d in enumerate(rec["days"]):
+            if d["date"] not in rp["dates"] and d["date"] in by_date:
+                rec["days"][i] = json.loads(json.dumps(by_date[d["date"]]))
+                continue
+            od = by_date.get(d["date"], {})
+            if od.get("checkin"):
+                ck = dict(od["checkin"])
+                labels = [it["label"] for it in d["items"]]
+                ck["done_labels"] = [l for l in ck.get("done_labels", []) if l in labels]
+                ck["done"], ck["total"] = len(ck["done_labels"]), len(labels)
+                ck["pct"] = round(100 * ck["done"] / ck["total"]) if ck["total"] else 0
+                d["checkin"] = ck
+            if d["date"] in (rp.get("append_dates") or []):
+                d["extras_added_at"] = now_for(uid).isoformat(timespec="seconds")
         base, version = old.get("base_id") or old["plan_id"], old.get("version", 1) + 1
         rec.update(plan_id=f"{base}-v{version}", version=version, base_id=base, replaces=old["plan_id"],
-                   replan_reason=rp.get("reason"), changed_days=rp["dates"], replan_checkin=rp.get("checkin_date"))
+                   replan_reason=rp.get("reason"), changed_days=rp["dates"], change_mode=rp.get("mode", "checkin"),
+                   replan_checkin=rp.get("checkin_date") if rp.get("mode") != "change" else None,
+                   changes=state.get("replan_changes") or [], asked_at=rp.get("asked_at"))
         old.update(status="replaced", replaced_by=rec["plan_id"])
         gateway.private_put(me, uid, "plans", old["plan_id"], old)
+    else:
+        for i, d in enumerate(rec["days"]):
+            hit = day_map(uid).get(d["date"])
+            if hit and hit[0]["days"][hit[1]].get("checkin"):
+                rec["days"][i] = json.loads(json.dumps(hit[0]["days"][hit[1]]))
+                print(f"  [save_plan] {d['date']} already has a check-in: kept that day as it was")
     gateway.private_put(me, uid, "plans", rec["plan_id"], rec)
     print(f"  [save_plan] plan {rec['plan_id']} v{rec['version']} for {range_label(rec['week_start'], rec['week_end'])} saved to My calendar")
     if cal_connection(uid):
@@ -2909,9 +3092,12 @@ def result_of(state):
     st = state.get("status")
     rp = state.get("replan") or {}
     if st == "saved":
+        if rp.get("mode") == "change":
+            return "change approved"
         return f"plan v{rp.get('version', 1) + 1} approved" if rp.get("dates") else "plan saved"
     return {"not_saved": "not saved", "needs_dates": "asked for dates", "reviewed": "progress report",
-            "safety_stop": "safety reply", "no_change": "no change needed"}.get(st, st or ("answered" if state.get("reply") else "done"))
+            "safety_stop": "safety reply", "no_change": "no change needed",
+            "needs_scope": "asked which days"}.get(st, st or ("answered" if state.get("reply") else "done"))
 
 
 def traced(name, fn):
@@ -2919,6 +3105,7 @@ def traced(name, fn):
         uid = state.get("athlete_id")
         rid = new_run_id() if name == "load_memory" else (state.get("run_id") or ACTIVE_RUN.get(uid) or new_run_id())
         ACTIVE_RUN[uid] = rid
+        SIM_LOCAL.flags = state.get("sim") or {}
         if name == "load_memory":
             trace(uid, "Member", ("New check-in: replan request" if state.get("replan_request")
                                   else f"Request: {state.get('request', '')}"), "", rid, kind="request")
@@ -2933,6 +3120,7 @@ def traced(name, fn):
         except Exception as e:
             trace(uid, AGENT_OF.get(name, name), f"Error: {type(e).__name__}: {e}", "nothing was saved", rid, kind="error")
             raise
+
         what, ev = node_summary(name, state, upd)
         if what:
             kind = "approval" if name == "human_approval" else "step"
@@ -3107,10 +3295,97 @@ def plan_fit_check(uid, recovery=None):
     reason = f"rest score {rec.get('readiness')} ({zone})" + (f", soreness {sore:g}/5" if sore else "")
     if rec.get("trust") not in ("trusted", None):
         reason += f"; {rec.get('data_note')}"
+    hit = day_map(uid).get(str(rec.get("date")))
+    ck = hit[0]["days"][hit[1]].get("checkin") if hit else None
     return {"plan_id": first_plan["plan_id"], "version": first_plan.get("version", 1),
+            "checkin_time": (ck or {}).get("saved_at"),
             "dates": [u[0] for u in picked], "sessions": {u[0]: u[2]["session"] for u in picked},
             "reason": reason, "checkin_date": rec.get("date"), "readiness": rec.get("readiness"), "zone": zone,
             "trust": rec.get("trust")}
+
+
+def plan_change(uid, text, today, answer=""):
+    text, answer = text or "", (answer or "").strip().lower()
+    if not CHANGE_WORDS.search(text) or NEW_PLAN_WORDS.search(text):
+        return None
+    dm, t = day_map(uid), today.isoformat()
+    future = sorted(d for d in dm if d >= t)
+    if not future:
+        return None
+    base = dm[future[0]][0]
+    bdays = {d["date"]: d for d in base["days"]}
+    scope = ("both" if "both" in answer else "upcoming" if re.search(r"upcoming|coming|next|other", answer)
+             else "today" if "today" in answer else scope_of(text))
+    kind = change_kind(text)
+    yes = is_yes(answer) or bool(re.search(r"\b(yes|anyway|full|sure|ok)\b", answer))
+    light = "light" in answer
+    up = [d for d in sorted(bdays) if d > t and not bdays[d]["rest"]]
+    rng = f"{short(date.fromisoformat(up[0]))} – {short(date.fromisoformat(up[-1]))}" if up else "the rest of your plan"
+    if scope == "unclear":
+        verb = "more exercises" if kind == "add" else "the change"
+        return {"ask": {"kind": "scope", "options": ["Today", "Upcoming days", "Both"],
+                        "text": f"Do you want {verb} **for today**, or for your **upcoming days** ({rng})? "
+                                "Reply \u201ctoday\u201d or \u201cupcoming\u201d."}}
+    if scope == "today":
+        dates = [t]
+    elif scope == "upcoming":
+        dates = up
+    elif scope == "both":
+        dates = [t] + up
+    elif scope == "tomorrow":
+        dates = [(today + timedelta(days=1)).isoformat()]
+    else:
+        names = [n.lower() for n in scope.split(":", 1)[1].split(",")]
+        dates = [d for d in sorted(bdays) if d >= t and bdays[d]["day"].lower() in names][:len(names)]
+    dates = [d for d in dates if d in bdays]
+    if not dates:
+        return {"ask": {"kind": "scope", "options": ["Today", "Upcoming days"],
+                        "text": "That day is not in your saved plan. Which days should I change: **today**, or your "
+                                f"**upcoming days** ({rng})?"}}
+    if t in dates and bdays[t]["rest"] and kind == "add" and not yes:
+        return {"ask": {"kind": "rest_day", "options": ["Yes, add today", "Upcoming days instead"],
+                        "text": "Today is a rest day in your plan. Do you want to add a workout today anyway? "
+                                "Reply \u201cyes\u201d, or tell me another day."}}
+    with contextlib.redirect_stdout(io.StringIO()):
+        rec = get_recovery_status.invoke({"athlete_id": uid})
+    if t in dates and kind in ("add", "heavier") and rec.get("zone") in ("yellow", "red") and not (yes or light):
+        return {"ask": {"kind": "readiness", "options": ["Light", "Yes, full"],
+                        "text": f"Your rest score today is {rec.get('readiness')} ({rec.get('zone')}). I'd suggest light "
+                                "work only. Reply \u201clight\u201d or \u201cyes, full\u201d."}}
+    append = [d for d in dates if kind == "add" and (d == t or bdays[d].get("checkin"))]
+    times = {d: bdays[d]["checkin"].get("saved_at") for d in dates if bdays[d].get("checkin")}
+    return {"mode": "change", "plan_id": base["plan_id"], "version": base.get("version", 1), "dates": dates,
+            "scope": scope.split(":")[0], "kind": kind, "append_dates": append, "light": light or rec.get("zone") == "red",
+            "request": text[:200], "reason": f"you asked: \u201c{text[:90]}\u201d", "checkin_times": times,
+            "asked_at": now_for(uid).isoformat(timespec="seconds"), "readiness": rec.get("readiness"), "zone": rec.get("zone")}
+
+
+def session_limit(uid):
+    mins = re.findall(r"\d+", str((get_profile(uid) or {}).get("session_minutes") or ""))
+    return int(mins[0]) if mins else None
+
+
+def est_minutes(ex):
+    n = len(ex_list(ex))
+    return 7 * n + 5 if n else 0
+
+
+def change_summary(rp):
+    ch = rp.get("changes") or []
+    days = [date.fromisoformat(c["date"]) for c in ch]
+    if rp.get("mode") == "change" and ch and all(c.get("append") for c in ch):
+        n = sum(len(c["added"]) for c in ch)
+        where = "today" if len(days) == 1 and rp.get("scope") == "today" else ", ".join(short(d) for d in days)
+        return f"{n} extra exercise{'s' if n != 1 else ''} added to {where} ({', '.join(wshort(d) for d in days)})"
+    if len(days) == 1:
+        sess = unbold(ch[0]["after"]["session"])
+        return f"{wshort(days[0])} becomes {('a ' + sess.lower()) if sess else 'a new'} day"
+    return f"{len(days)} days updated: {wshort(days[0])} – {wshort(days[-1])}"
+
+
+def change_minutes(rp):
+    ch = [c for c in rp.get("changes") or [] if c.get("append")]
+    return sum(est_minutes(c["before"]["exercises"]) for c in ch), sum(est_minutes(c["after"]["exercises"]) for c in ch)
 
 
 def check_plan_fit(state: PlanState) -> PlanState:
@@ -3145,20 +3420,40 @@ def lighten(cells):
     return [day, sess if re.search(r"\blight", sess, re.I) else f"{sess} (lighter)", ex, rep_]
 
 
-def merge_replan(old_md, new_md, dates):
+def ex_list(ex):
+    return [x.strip() for x in re.split(r"\s*[;•·\n]\s*", ex or "") if x.strip() and x.strip() not in ("-", "—")]
+
+
+def merge_replan(old_md, new_md, dates, mode="checkin", append_dates=(), kind=""):
     old_rows, new_rows = plan_rows(old_md), plan_rows(new_md)
     dd = [date.fromisoformat(x) for x in dates]
     changes, out = [], []
     for cells in old_rows:
         hit = next((d for d in dd if _row_date(cells, d)), None)
-        if hit:
-            new = next((c for c in new_rows if _row_date(c, hit)), None) or cells
-            new = lighten([cells[0]] + new[1:])
-            changes.append({"date": hit.isoformat(), "before": {"session": cells[1], "exercises": cells[2]},
+        if not hit:
+            out.append(cells)
+            continue
+        new = next((c for c in new_rows if _row_date(c, hit)), None) or cells
+        new = [cells[0]] + (new + ["", "", ""])[1:4]
+        if hit.isoformat() in append_dates:
+            old_names = " ".join(ex_list(cells[2])).lower()
+            extra = [x for x in ex_list(new[2]) if re.split(r"\s+\d", x)[0].strip().lower() not in old_names][:3]
+            extra = extra or ex_list(new[2])[:2]
+            added = [f"{x} (extra)" for x in extra]
+            rest_day = bool(re.search(r"\b(rest|off)\b", cells[1].lower())) or not ex_list(cells[2])
+            sess = (new[1] if rest_day else (cells[1] if "extra" in cells[1].lower() else f"{cells[1]} + extra"))
+            new = [cells[0], sess, "; ".join(([] if rest_day else ex_list(cells[2])) + added), cells[3]]
+            changes.append({"date": hit.isoformat(), "append": True, "added": added,
+                            "before": {"session": cells[1], "exercises": cells[2]},
                             "after": {"session": new[1], "exercises": new[2]}})
             out.append(new)
-        else:
-            out.append(cells)
+            continue
+        if mode != "change" or kind == "lighter":
+            new = lighten(new)
+        changes.append({"date": hit.isoformat(), "append": False, "added": [],
+                        "before": {"session": cells[1], "exercises": cells[2]},
+                        "after": {"session": new[1], "exercises": new[2]}})
+        out.append(new)
     ready = next((l for l in new_md.splitlines() if l.lower().strip("*# ").startswith("readiness")), "")
     why = next((l for l in new_md.splitlines() if l.lower().strip("* ").startswith("why this plan")), "")
     table = ["| Date | Session | Exercises (sets x reps @ kg) | Report |", "|---|---|---|---|"]
@@ -3259,7 +3554,8 @@ print("My calendar ready. Plan parsing example:", parse_item("Barbell Bench Pres
 # ==========================================================================
 AGENTS = {"progress_analyst": "Progress Checker", "planner": "Plan Coach", "coach_answer": "Coach",
           "safety_response": "Safety reply", "acknowledge": "Profile update", "starter_setup": "Starter week",
-          "human_approval": "Member approval", "finalize": "Finish", "ask_dates": "Ask for the plan dates"}
+          "human_approval": "Member approval", "finalize": "Finish", "ask_dates": "Ask for the plan dates",
+          "ask_scope": "Ask which days to change"}
 ASSIGNABLE = ["coach_answer", "progress_analyst", "planner", "acknowledge"]
 
 COORDINATOR_PROMPT = """You are the Coordinator of FitPlan, a team of AI agents that help a gym member.
@@ -3292,6 +3588,16 @@ def fallback_steps(u):
 
 def plan_work(state):
     u = state["understanding"]
+    if state.get("scope_ask"):
+        return (["ask_scope"], "the request could change different days, so the Coordinator asks which ones first",
+                "Coordinator (change rule)")
+    if (state.get("replan") or {}).get("mode") == "change":
+        rp = state["replan"]
+        where = {"today": "today", "upcoming": "the upcoming days", "both": "today and the upcoming days"}.get(
+            rp["scope"], ", ".join(rp["dates"]))
+        return (["progress_analyst", "planner"],
+                f"the member asked to change {where} of the saved plan, so the Progress Checker reviews today's data "
+                "and the Plan Coach changes only those days", "Coordinator (change rule)")
     if state.get("replan_request"):
         rp = state.get("replan") or {}
         if not rp.get("dates"):
@@ -3359,6 +3665,11 @@ def coordinator(state: PlanState) -> PlanState:
         team_log(state, "Report back", note)
         if last == "revise":
             order = ["planner"] + list(order)
+    if order and order[0] == "ask_scope":
+        ask = (state.get("scope_ask") or {}).get("text", "Which days should I change?")
+        upd = {"reply": ask, "status": "needs_scope"}
+        print(f"  [coordinator] asks the member which days to change")
+        order = list(order[1:])
     if order and order[0] == "ask_dates":
         ask = ask_dates_text(state.get("plan_dates_note") or {}, state.get("date_answer") or "", state_today(state))
         prev = state.get("reply") or ""
@@ -3920,25 +4231,59 @@ def libcheck_html(checks):
             f"<th>Result</th><th>Why</th></tr>{rows}</table></div>")
 
 
-def replan_html(rp):
+def replan_html(rp, limit=None):
     if not rp or not rp.get("changes"):
         return ""
-    v = rp.get("new_version", 2)
+    ch = rp["changes"]
+    lines = []
+    if rp.get("mode") == "change":
+        lines.append(("b", "Asked", esc(rp.get("request", ""))))
+        for c in ch:
+            ck_t = clock((rp.get("checkin_times") or {}).get(c["date"]))
+            if ck_t:
+                lines.append(("g", "&#10003; Kept", f"Your check-in at <b>{ck_t}</b> on {wshort(date.fromisoformat(c['date']))}: "
+                              f"finished exercises stay ticked"))
+        added = [x for c in ch for x in c.get("added", [])]
+        if added:
+            before_m = sum(est_minutes(c["before"]["exercises"]) for c in ch if c.get("append"))
+            after_m = sum(est_minutes(c["after"]["exercises"]) for c in ch if c.get("append"))
+            over = f" (your limit is {limit} min)" if limit and after_m > limit else ""
+            lines.append(("b", "+ Added", f"{esc(', '.join(re.split(r'[0-9]', unbold(x))[0].strip() for x in added))}, "
+                          f"about {after_m - before_m} more minutes (about {after_m} min in total{over})"))
+        if any(not c.get("append") for c in ch):
+            lines.append(("b", "~ Changed", ", ".join(wshort(date.fromisoformat(c["date"])) for c in ch if not c.get("append"))))
+    else:
+        lines.append(("y", "Why", f"Your check-in on <b>{wshort(date.fromisoformat(rp['checkin_date']))}"
+                      + (f" at {clock(rp.get('checkin_time'))}" if rp.get("checkin_time") else "")
+                      + f"</b>: {esc(rp.get('reason', ''))}" if rp.get("checkin_date") else esc(rp.get("reason", ""))))
+        lines.append(("b", "~ Changed", "fewer sets and weights about 15% lower on the changed day"
+                      + ("s" if len(ch) > 1 else "")))
+    lines.append(("n", "= Same", "Every other day in your plan is not changed"))
+    rows = "".join(f"<div class='rpl'><span class='chip {k}'>{t}</span> {v}</div>" for k, t, v in lines)
     cards = ""
-    for ch in rp["changes"]:
-        d = date.fromisoformat(ch["date"])
-        b_ex = "<br>".join(esc(unbold(x)) for x in re.split(r"\s*;\s*", ch["before"]["exercises"]) if x.strip())
-        a_ex = "<br>".join(esc(unbold(x)) for x in re.split(r"\s*;\s*", ch["after"]["exercises"]) if x.strip())
-        cards += (f"<div class='cmp'><div class='cday old'><span class='chip r'>Before (v{v - 1})</span>"
-                  f"<h4>{d:%a %-d %b} · {esc(unbold(ch['before']['session']))}</h4><div class='cex'>{b_ex}</div></div>"
-                  f"<div class='carrow'>&rarr;</div><div class='cday new'><span class='chip b'>After (v{v})</span>"
-                  f"<h4>{d:%a %-d %b} · {esc(unbold(ch['after']['session']))}</h4><div class='cex'>{a_ex}</div></div></div>")
-    names = {"google": "Google Calendar", "email": "email invites", "link": "calendar link"}
-    cal = (f"<b>{len(rp['changes'])} calendar event(s) will be updated</b> ({names.get(rp.get('calendar'), rp.get('calendar'))})"
-           if rp.get("calendar") else "My calendar will be updated")
-    return (f"<div class='replanbox'><div class='rptop'><b>Plan v{v - 1} &rarr; v{v}</b><span>{len(rp['changes'])} day(s) changed · "
-            f"the rest stay the same</span></div><div class='rpwhy'>Why: {esc(rp.get('reason', ''))}</div>{cards}"
-            f"<div class='rpcal'>&#128197; If you approve: {cal}. Version {v - 1} is kept in your history.</div></div>")
+    for c in ch:
+        d = date.fromisoformat(c["date"])
+        old = ex_list(c["before"]["exercises"])
+        new = ex_list(c["after"]["exercises"])
+        if c.get("append"):
+            b_ex = "<br>".join(f"<span class='okc'>&#10003;</span> {esc(unbold(x))}" for x in old) or "Rest day"
+            a_ex = "<br>".join((f"<span class='addc'>+</span> {esc(unbold(x).replace(' (extra)', ''))} <i class='xtra'>extra</i>"
+                                if "(extra)" in x else f"<span class='okc'>&#10003;</span> {esc(unbold(x))}") for x in new)
+            left, right, cls = "Before", "After you approve", "keep"
+        else:
+            b_ex = "<br>".join(esc(unbold(x)) for x in old)
+            a_ex = "<br>".join(esc(unbold(x)) for x in new)
+            left, right, cls = "Now", "After you approve", "old"
+        cards += (f"<div class='cmp'><div class='cday {cls}'><span class='chip {'g' if cls == 'keep' else 'r'}'>{left}</span>"
+                  f"<h4>{d:%a %-d %b} · {esc(unbold(c['before']['session']))}</h4><div class='cex'>{b_ex}</div></div>"
+                  f"<div class='carrow'>&rarr;</div><div class='cday new'><span class='chip b'>{right}</span>"
+                  f"<h4>{d:%a %-d %b} · {esc(unbold(c['after']['session']))}</h4><div class='cex'>{a_ex}</div></div></div>")
+    names = {"google": "your Google Calendar", "email": "your calendar invites", "link": "your calendar link"}
+    cal = (f"{', '.join(wshort(date.fromisoformat(c['date'])) for c in ch)} in {names.get(rp.get('calendar'), 'your calendar')} "
+           "will be updated." if rp.get("calendar") else "My calendar will be updated.")
+    when = clock(rp.get("asked_at")) and f"asked at {clock(rp.get('asked_at'))}"
+    return (f"<div class='replanbox'><div class='rptop'><b>What changes: {esc(change_summary(rp))}</b><span>{when or ''}</span></div>"
+            f"<div class='rplines'>{rows}</div>{cards}<div class='rpcal'>&#128197; {cal} Your current plan is kept in your history.</div></div>")
 
 
 def replan_banner_html(fit):
@@ -3952,7 +4297,30 @@ def replan_banner_html(fit):
             "as it is for now.</div></div>")
 
 
-def plan_html(plan_md, status, feedback="", dates="", evidence=None, checks=None, replan=None):
+def why_html(day_label, cells_text, evidence=None, findings=None, checks=None, change=None, approved_at=None):
+    rows = []
+    if change:
+        rows.append(("Changed because", esc(change)))
+    ev = evidence or {}
+    if ev.get("checkin_date"):
+        rows.append(("Recovery data", f"check-in {esc(str(ev['checkin_date']))}: rest score {ev.get('readiness')}, "
+                     f"{esc(ev.get('trust') or '')}"))
+    ids = sorted(set(re.findall(r"\bR\d\b", cells_text)))
+    fx = {f.get("id"): f for f in (findings or [])}
+    if ids:
+        rows.append(("Findings used", "<br>".join(f"<b>{i}</b> {esc((fx.get(i) or {}).get('topic', ''))}: "
+                                                    f"{esc((fx.get(i) or {}).get('action', ''))}" for i in ids)))
+    lib = [c for c in (checks or []) if c["title"].lower() in cells_text.lower() or not c["fits"]]
+    if lib:
+        rows.append(("Community", "<br>".join(f"{esc(c['title'])}: {'used, ' if c['fits'] else 'skipped, '}{esc(c['why'])}" for c in lib)))
+    rows.append(("Checked by", "plan check: your training days, session length and weight targets"))
+    if approved_at:
+        rows.append(("Approved", f"by you on {datetime.fromisoformat(approved_at):%a %-d %b} at {clock(approved_at)}"))
+    body = "".join(f"<div class='ev'><div class='k'>{k}</div><div>{v}</div></div>" for k, v in rows)
+    return f"<details class='whyd'><summary>Why?</summary><div class='whyin'><b>Why {esc(day_label)} looks like this</b>{body}</div></details>"
+
+
+def plan_html(plan_md, status, feedback="", dates="", evidence=None, checks=None, replan=None, report=None, limit=None):
     if not plan_md:
         return ""
     rows = plan_rows(plan_md)
@@ -3962,24 +4330,110 @@ def plan_html(plan_md, status, feedback="", dates="", evidence=None, checks=None
     for day, sess, ex, rep in rows:
         rest = bool(re.search(r"\brest\b", sess.lower())) or ex.strip() in ("", "-")
         items = "<br>".join(esc(unbold(p.strip())) for p in re.split(r"\s*;\s*", ex) if p.strip() and p.strip() != "-")
+        changed = next((c for c in (replan or {}).get("changes", []) if _row_date([day], date.fromisoformat(c["date"]))), None)
+        why = "" if rest else why_html(unbold(day), f"{sess} {ex} {rep}", evidence, (report or {}).get("findings"), checks,
+                                       (replan or {}).get("reason") if changed else None)
         cards += (f"<div class='dcard {'rest' if rest else ''}'><div class='d'>{esc(unbold(day))}<span>{'' if rest else esc(unbold(rep))}</span></div>"
-                  f"<div class='ss'>{esc(unbold(sess))}</div><div class='ex'>{items or 'Recover, walk, stretch'}</div></div>")
+                  f"<div class='ss'>{esc(unbold(sess))}</div><div class='ex'>{items or 'Recover, walk, stretch'}</div>{why}</div>")
     if not rows:
         cards = f"<div style='white-space:pre-wrap'>{esc(unbold(plan_md))}</div>"
     st = {"pending": ("wait", "Waiting for your OK"), "saved": ("saved", "Saved to your calendar"),
           "not_saved": ("no", "Not saved")}.get(status, ("wait", "Waiting for your OK"))
     if replan and replan.get("changes") and status == "not_saved":
-        st = ("no", f"Kept plan v{replan.get('new_version', 2) - 1}")
+        st = ("no", "Kept your current plan")
     fb = (f"<div class='okbox' style='margin-bottom:10px'>Updated with your request: &ldquo;{esc(feedback)}&rdquo;</div>"
           if feedback else "")
-    title = (f"Your updated plan (v{replan.get('new_version', 2)})" if replan and replan.get("changes") else "Your plan")
+    title = "Your updated plan" if replan and replan.get("changes") else "Your plan"
     return (f"<div class='panel' style='border:2px solid {'#16A34A' if status == 'saved' else '#F5D48A'}'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px'>"
             f"<h3 style='margin:0'>{title}{': ' + esc(dates) if dates else ''}</h3><span class='pstatus {st[0]}'>{st[1]}</span></div>"
-            f"{replan_html(replan)}{evidence_html(evidence)}"
+            f"{replan_html(replan, limit)}{evidence_html(evidence)}"
             f"<div style='color:#B45309;font-size:13.5px;margin-bottom:10px'>{esc(unbold(ready))}</div>{fb}<div class='days'>{cards}</div>"
             + (f"<div class='why'><b>Why this plan:</b> {esc(unbold(why))}</div>" if why else "")
             + libcheck_html(checks) + "</div>")
+
+
+def agent_map_html(d):
+    def st(x):
+        return {"working": "on", "done": "done", "waiting": "wait", "watching": "coord", "ready": ""}.get(x, "")
+    order = d.get("order") or []
+    status = d.get("status")
+    co = (d.get("co") or ("ready", "", ""))[0]
+    checker, coach, qa = (d.get("checker") or ("ready",))[0], (d.get("coach") or ("ready",))[0], (d.get("qa") or ("ready",))[0]
+    if order:
+        checker = checker if "progress_analyst" in order or checker != "ready" else "skip"
+        coach = coach if "planner" in order or coach != "ready" else "skip"
+        qa = qa if "coach_answer" in order or qa not in ("ready", None) else "skip"
+    you = "done" if d.get("feed") else ""
+    ok = "wait" if status == "pending" else ("done" if status in ("saved", "not_saved") else "")
+    nodes = [("you", "You", "asked" if you else "ask anything", you, 10, 40),
+             ("co", "Coordinator", "assigns · receives", "coord" + (" on" if co == "working" else ""), 300, 130),
+             ("pc", "Progress Checker", {"done": "report ready", "working": "reviewing…", "skip": "not needed"}.get(checker, "waiting"),
+              {"skip": "skip"}.get(checker, st(checker)), 560, 50),
+             ("pl", "Plan Coach", {"done": "plan ready", "working": "writing your week…", "skip": "not needed"}.get(coach, "waiting"),
+              {"skip": "skip"}.get(coach, st(coach)), 560, 200),
+             ("qa", "Coach", {"done": "answered", "working": "answering…", "skip": "not needed"}.get(qa, "waiting"),
+              {"skip": "skip"}.get(qa, st(qa)), 300, 300),
+             ("ok", "Your OK", {"wait": "waiting for you", "done": "decided"}.get(ok, "next"), ok, 760, 310)]
+    centers = {k: (x + 75, y + 43) for k, _, _, _, x, y in nodes}
+    active = {"pc": checker == "working", "pl": coach in ("working",), "qa": qa == "working", "ok": ok == "wait"}
+    lines = ""
+    for a, b in [("you", "co"), ("co", "pc"), ("co", "pl"), ("co", "qa"), ("pl", "ok")]:
+        (x1, y1), (x2, y2) = centers[a], centers[b]
+        on = active.get(b)
+        dash = "stroke-dasharray='14 8' class='flow'" if on else ""
+        colr, wid = ("#2563EB", 5) if on else ("#94A3B8", 4)
+        lines += (f"<line x1='{x1}' y1='{y1}' x2='{x2}' y2='{y2}' stroke='{colr}' stroke-width='{wid}' {dash} "
+                  "stroke-linecap='round'/>")
+    boxes = "".join(f"<div class='an {cls}' style='left:{x}px;top:{y}px'><div class='side'></div><div class='top'>{esc(t)}"
+                    f"<small>{esc(sub)}</small></div></div>" for k, t, sub, cls, x, y in nodes)
+    now = (d.get("co") or ("", "", ""))[1] or "Waiting for your message"
+    return (f"<div class='stage3d'><div class='plane3d'><div class='grid3d'></div><svg width='900' height='430' class='lines3d'>{lines}</svg>"
+            f"{boxes}</div><div class='now3d'><b>Now:</b> {esc(now)}</div>"
+            "<div class='legend3d'><span class='chip g'>done</span><span class='chip b'>working</span>"
+            "<span class='chip y'>waits for you</span><span class='chip n'>not needed</span></div></div>")
+
+
+def today_html(uid):
+    t = today_for(uid)
+    hit = day_map(uid).get(t.isoformat())
+    with contextlib.redirect_stdout(io.StringIO()):
+        r = get_recovery_status.invoke({"athlete_id": uid})
+    n = now_for(uid)
+    if hit:
+        p_, i = hit
+        day = p_["days"][i]
+        ck = day.get("checkin") or {}
+        if day["rest"]:
+            head, sub = "Rest day", "Recover, walk and stretch"
+        else:
+            head = f"{esc(unbold(day['session']))} · about {7 * len(day['items']) + 5} min"
+            sub = f"{len(day['items'])} exercises · your training day" + (" · updated after your check-in" if p_.get("replaces") else "")
+        pills = []
+        first = next((it for it in day["items"] if it.get("kg")), None)
+        if first:
+            pills.append(f"&#127947; {esc(first['name'])} <b>{first['kg']:g} kg</b> today")
+        if ck:
+            pills.append(f"&#10003; {ck['done']} of {ck['total']} done · checked in {clock(ck.get('saved_at'))}")
+        elif not day["rest"]:
+            pills.append("Not checked in yet")
+        c = cal_connection(uid)
+        if c:
+            wt = (get_profile(uid) or {}).get("workout_time") or ""
+            pills.append(f"&#128197; In your calendar{(' ' + wt) if wt else ''}")
+    else:
+        head, sub, pills = "No plan for today", "Ask your coach for a plan, e.g. \u201cplan from today for one week\u201d", []
+    pill_html = "".join(f"<span class='tpill'>{x}</span>" for x in pills)
+    if r.get("has_data"):
+        col = {"green": "#22C55E", "yellow": "#F59E0B", "red": "#EF4444"}[r["zone"]]
+        chip = {"trusted": ("g", "Fresh"), "out of date": ("y", "Out of date"), "conflicting": ("r", "Conflicting")}.get(r.get("trust"), ("y", ""))
+        ring = (f"<div class='ring3d' style='background:conic-gradient({col} 0 {r['readiness']}%,#E2E8F0 {r['readiness']}% 100%)'>"
+                f"<div><b>{r['readiness']}</b><span>rest score</span></div></div><div><span class='chip {chip[0]}'>{chip[1]}</span></div>"
+                f"<div class='tsmall'>{esc(ZONE_GUIDANCE[r['zone']].split(',')[0].capitalize())} · now {clock(n.isoformat())}</div>")
+    else:
+        ring = f"<div class='ring3d'><div><b>--</b><span>rest score</span></div></div><div class='tsmall'>No check-in yet · now {clock(n.isoformat())}</div>"
+    return (f"<div class='today3d'><div class='tcard3d'><div class='tk'>{('TODAY · ' + f'{t:%a %-d %b}').upper()}</div><h3>{head}</h3>"
+            f"<div class='tsub'>{sub}</div><div class='tpills'>{pill_html}</div></div><div class='tring'>{ring}</div></div>")
 
 
 def trace_frame(uid, run_id):
@@ -4376,17 +4830,27 @@ def week_html(p):
     return f"<div class='week'>{cards}</div>"
 
 
-def day_head_html(d, today_iso=None):
-    if d["rest"]:
+def day_head_html(d, today_iso=None, plan=None):
+    if d["rest"] and not d["items"]:
         return (f"<div class='panel'><h3 style='margin:0'>{date.fromisoformat(d['date']):%A %d %B} is a rest day</h3>"
                 "<div style='color:#5B6B82'>Recover, walk and stretch. You can still save a check-in for your sleep and soreness.</div></div>")
-    exs = "".join(f"<li>{esc(it['label'])}</li>" for it in d["items"])
+    exs = "".join(f"<li>{esc(it['label'].replace(' (extra)', ''))}{' <i class=xtra>extra</i>' if '(extra)' in it['label'] else ''}</li>"
+                  for it in d["items"])
+    ck = d.get("checkin") or {}
+    times = " · ".join(x for x in [f"checked in at {clock(ck['saved_at'])}" if ck.get("saved_at") else "",
+                                   f"extras added at {clock(d['extras_added_at'])}" if d.get("extras_added_at") else ""] if x)
+    p_ = plan or {}
+    changed = d["date"] in (p_.get("changed_days") or [])
+    why = why_html(f"{date.fromisoformat(d['date']):%a %-d %b}", f"{d['session']} {d.get('report', '')} "
+                   + " ".join(it["label"] for it in d["items"]), p_.get("evidence"), p_.get("findings"), p_.get("library_check"),
+                   p_.get("replan_reason") if changed else None, p_.get("approved_at")) if p_ else ""
     return (f"<div class='panel'><h3 style='margin:0 0 4px'>{date.fromisoformat(d['date']):%A %d %B}: {esc(re.sub(r'[*]', '', d['session']))}</h3>"
-            f"<div style='color:#5B6B82;font-size:14px'>"
+            + (f"<div class='tsmall' style='margin-bottom:2px'>{times}</div>" if times else "")
+            + "<div style='color:#5B6B82;font-size:14px'>"
             + ("Upcoming workout. You can tick it off on the day." if today_iso and d["date"] > today_iso
                else "Past workout. Tick each exercise you did below, then save your day." if today_iso and d["date"] < today_iso
                else "Today's workout. Tick each exercise you did below, then save your day.") + "</div>"
-            f"<ul style='margin:8px 0 0 0'>{exs}</ul></div>")
+            + f"<ul style='margin:8px 0 0 0'>{exs}</ul>{why}</div>")
 
 
 def day_result_html(ck):
@@ -4402,7 +4866,7 @@ def day_result_html(ck):
             f"<div style='margin:10px 0 4px;font-weight:700'>Completed {ck['done']} of {ck['total']} exercises ({bar}%)</div>"
             f"<div class='bar'><span style='width:{bar}%'></span></div>"
             f"<div class='mini' style='margin-top:6px'>Rest score {ck['readiness']}/100 from {ck['sleep']:g} h sleep and soreness {ck['soreness']:g}/5"
-            f"  ·  effort {ck['rpe']:g}/10  ·  saved {ck['saved_at'][11:16]}</div></div></div>")
+            f"  ·  effort {ck['rpe']:g}/10  ·  checked in at {clock(ck['saved_at'])}</div></div></div>")
 
 
 def community_feed_html(uid, filt="All"):
@@ -4520,6 +4984,65 @@ def has_history(uid):
 
 
 PAGE_CSS += """
+.chip.n {background:#F1F5F9; color:#334155; border:1px solid #CBD5E1}
+.rplines {margin-top:8px; font-size:14px; line-height:1.75}
+.rpl .chip {min-width:86px; text-align:center}
+.okc {color:#16A34A; font-weight:800} .addc {color:#1D4ED8; font-weight:800} .xtra {color:#5B6B82; font-size:12px}
+.cday.keep {background:#fff}
+details.whyd {margin-top:8px}
+details.whyd summary {display:inline-block; cursor:pointer; font-size:12.5px; font-weight:700; color:#2563EB; border:1px solid #BFD3FB;
+                      border-radius:8px; padding:3px 9px; background:#EFF6FF; list-style:none}
+details.whyd summary::-webkit-details-marker {display:none}
+details.whyd[open] summary {background:#2563EB; color:#fff}
+.whyin {margin-top:8px; border:2px solid #2563EB; border-radius:12px; padding:10px 12px; background:#fff; font-size:13px}
+.whyin .ev {display:flex; gap:10px; padding:6px 0; border-bottom:1px solid #EEF2F7} .whyin .ev:last-child {border:none}
+.whyin .ev .k {width:110px; flex:none; color:#5B6B82}
+.stage3d {position:relative; height:430px; perspective:1100px; border-radius:18px; overflow:hidden; border:1px solid #DCE6F7;
+          background:radial-gradient(ellipse at 50% 30%, #FFFFFF 0%, #EAF1FD 70%); margin:6px 0 12px}
+.plane3d {position:absolute; left:50%; top:52%; width:900px; height:430px; margin:-215px 0 0 -450px;
+          transform:rotateX(52deg) rotateZ(-8deg); transform-style:preserve-3d}
+.grid3d {position:absolute; inset:0; border-radius:20px; opacity:.7;
+         background-image:linear-gradient(#D6E2F7 1px, transparent 1px), linear-gradient(90deg, #D6E2F7 1px, transparent 1px);
+         background-size:45px 45px}
+.lines3d {position:absolute; left:0; top:0; transform:translateZ(10px)}
+.lines3d .flow {animation:flow3d 1s linear infinite}
+@keyframes flow3d {to {stroke-dashoffset:-44}}
+.an {position:absolute; width:150px; height:86px; transform-style:preserve-3d; transition:transform .4s}
+.an .top {position:absolute; inset:0; border-radius:14px; background:#fff; border:2px solid #94A3B8; transform:translateZ(28px);
+          display:flex; flex-direction:column; align-items:center; justify-content:center; font-weight:800; font-size:15px; color:#0F172A}
+.an .top small {font-weight:600; font-size:11.5px; color:#5B6B82}
+.an .side {position:absolute; left:0; right:0; bottom:0; height:28px; background:#CBD5E1; border-radius:0 0 14px 14px;
+           transform-origin:bottom; transform:rotateX(-90deg)}
+.an.done .top {border-color:#16A34A} .an.done .side {background:#86EFAC}
+.an.on {transform:translateZ(18px)} .an.on .top {border-color:#2563EB; background:#EFF6FF; box-shadow:0 0 0 6px rgba(37,99,235,.18), 0 0 40px rgba(37,99,235,.6)}
+.an.on .side {background:#2563EB}
+.an.wait .top {border-color:#F59E0B; background:#FFFBEB} .an.wait .side {background:#FCD34D}
+.an.coord .top {background:#1E3A8A; color:#fff; border-color:#1E3A8A} .an.coord .top small {color:#C7D7FE} .an.coord .side {background:#172554}
+.an.skip .top {opacity:.55; border-style:dashed}
+.now3d {position:absolute; right:16px; top:14px; background:#fff; border:1px solid #E2E8F0; border-radius:12px; padding:10px 14px;
+        font-size:13.5px; max-width:340px; box-shadow:0 10px 24px -12px rgba(15,23,42,.25)}
+.legend3d {position:absolute; left:16px; bottom:12px; background:#fff; border:1px solid #E2E8F0; border-radius:12px; padding:7px 10px}
+.today3d {display:flex; gap:18px; align-items:center; margin:8px 0 4px; flex-wrap:wrap}
+.tcard3d {flex:1; min-width:280px; border-radius:20px; padding:20px 24px; color:#fff; background:linear-gradient(135deg, #2563EB, #1E3A8A);
+          transform:perspective(900px) rotateX(6deg); box-shadow:0 26px 40px -22px rgba(30,58,138,.8), 0 8px 0 #172554}
+.tcard3d * {color:#fff}
+.tcard3d .tk {font-size:12.5px; letter-spacing:.08em; opacity:.85} .tcard3d h3 {margin:2px 0 4px; font-size:22px}
+.tcard3d .tsub {opacity:.9; font-size:14px} .tpills {display:flex; gap:8px; flex-wrap:wrap; margin-top:12px}
+.tpill {background:rgba(255,255,255,.14); border:1px solid rgba(255,255,255,.25); border-radius:12px; padding:7px 11px; font-size:13px}
+.tring {width:230px; display:flex; flex-direction:column; align-items:center; gap:6px; background:#fff; border:1px solid #E2E8F0;
+        border-radius:16px; padding:14px; box-shadow:0 10px 24px -12px rgba(15,23,42,.18)}
+.ring3d {width:150px; height:150px; border-radius:50%; background:#E2E8F0; display:flex; align-items:center; justify-content:center;
+         transform:perspective(600px) rotateX(18deg); box-shadow:inset 0 -8px 16px rgba(0,0,0,.12), 0 18px 30px -16px rgba(22,163,74,.6)}
+.ring3d div {width:112px; height:112px; border-radius:50%; background:#fff; display:flex; flex-direction:column; align-items:center;
+             justify-content:center; box-shadow:0 6px 12px rgba(15,23,42,.12)}
+.ring3d b {font-size:36px} .ring3d span, .tsmall {font-size:12.5px; color:#5B6B82}
+.quickrow button {border:1.5px solid #2563EB !important; color:#1D4ED8 !important; border-radius:999px !important; font-weight:700 !important}
+@media (max-width: 760px) {
+  .stage3d {height:auto; perspective:none} .plane3d {position:static; transform:none; width:auto; height:auto; margin:0;
+  display:grid; grid-template-columns:1fr 1fr; gap:10px; padding:12px} .grid3d, .lines3d {display:none}
+  .an {position:static; width:auto; height:70px; transform:none !important} .an .top {transform:none} .an .side {display:none}
+  .now3d, .legend3d {position:static; margin:8px 12px; max-width:none} .tcard3d {transform:none}
+}
 .chip {display:inline-block; font-size:12.5px; font-weight:700; padding:2px 10px; border-radius:999px; margin-right:4px}
 .chip.g {background:#ECFDF5; color:#0F5132; border:1px solid #A7E3CF}
 .chip.y {background:#FFFBEB; color:#7A4B00; border:1px solid #F5D48A}
@@ -4811,6 +5334,10 @@ with gr.Blocks(title="FitPlan") as demo:
         with gr.Row(equal_height=True, elem_classes="statusline"):
             dash_status = gr.HTML("")
             dash_cal_btn = gr.Button("Calendar settings", size="sm", scale=0, min_width=170)
+        today_box = gr.HTML("")
+        with gr.Row():
+            today_open = gr.Button("Open today", size="sm", scale=0, min_width=140)
+            today_more = gr.Button("Add more for today", size="sm", scale=0, min_width=180)
         with gr.Column(elem_classes="chatcard"):
             gr.HTML("<div class='chathead'><b>Ask your coach</b></div>")
             chat = gr.Chatbot(value=[], show_label=False, layout="bubble", min_height=90, max_height=440,
@@ -4819,6 +5346,10 @@ with gr.Blocks(title="FitPlan") as demo:
             with gr.Row():
                 ask = gr.Textbox(placeholder="Ask your coach…", show_label=False, scale=5)
                 ask_btn = gr.Button("Send", variant="primary", elem_classes="big", scale=1, min_width=160)
+            with gr.Row(visible=False, elem_classes="quickrow") as quick_row:
+                q1 = gr.Button("Today", size="sm", scale=0, min_width=120)
+                q2 = gr.Button("Upcoming days", size="sm", scale=0, min_width=160)
+                q3 = gr.Button("Both", size="sm", scale=0, min_width=120)
         with gr.Row():
             gr.HTML("<div class='tip' style='text-align:left;padding-top:10px'>Try:</div>")
             ex1 = gr.Button("Plan from tomorrow for 1 week", size="sm", scale=0, min_width=240)
@@ -4830,6 +5361,7 @@ with gr.Blocks(title="FitPlan") as demo:
             gr.HTML("<div><b>No workouts yet.</b> The Progress Checker needs a few weeks of training to review. Check off "
                     "days in <b>My calendar</b> as you train, or load 4 weeks of made-up sample workouts to try FitPlan now.</div>")
             sample_btn = gr.Button("Load 4 weeks of sample workouts", variant="primary", scale=0, min_width=280)
+        agent_map = gr.HTML(agent_map_html({}))
         team = gr.HTML(team_html())
         reply_box = gr.Markdown("", elem_classes="replybox", visible=False)
         with gr.Row(equal_height=False):
@@ -5000,6 +5532,12 @@ with gr.Blocks(title="FitPlan") as demo:
                         tr_json = gr.DownloadButton("Download JSON", visible=False, scale=0, min_width=160)
                 d_tech_txt = gr.Textbox(label="Behind the scenes: file and query", lines=2, interactive=False, visible=False)
         d_tech = gr.Checkbox(label="Show technical details (full folder path, queries)", value=False)
+        with gr.Accordion("Demo controls (simulation)", open=False):
+            gr.HTML("<div class='mini'>Each switch is a simulation for testing. The next request uses it, then it turns off.</div>")
+            demo_down = gr.Checkbox(label="AI service does not respond", value=False)
+            demo_bad = gr.Checkbox(label="Model sends invalid output", value=False)
+            demo_stale = gr.Checkbox(label="Use a 4-day-old check-in", value=False)
+            demo_tool = gr.Checkbox(label="A tool fails (training history)", value=False)
 
     with gr.Column(visible=False) as restart_view:
         gr.HTML("<div class='h2'>Close FitPlan and open it again: nothing is lost</div><div class='sub'>This starts a brand-new "
@@ -5057,15 +5595,17 @@ with gr.Blocks(title="FitPlan") as demo:
         if d.get("reply") and not d.get("reply_done"):
             bubbles.append({"role": "assistant", "content": d["reply"]})
         waiting = d.get("status") == "needs_dates"
+        quick = list(d.get("quick") or []) if d.get("status") == "needs_scope" else []
+        qbtn = [gr.update(value=quick[i], visible=True) if i < len(quick) else gr.update(visible=False) for i in range(3)]
         return {team: team_html(d["checker"][0], d["coach"][0], d["checker"][1], d["coach"][1], d["handed"],
                                 d.get("co"), d.get("order"), d.get("qa")),
+                agent_map: agent_map_html(d), quick_row: gr.update(visible=bool(quick)), q1: qbtn[0], q2: qbtn[1], q3: qbtn[2],
                 feed_box: feed_html(d["feed"], show_tech), report_box: report_html(d["report"]),
                 plan_box: plan_html(d["plan"], d["status"], d.get("feedback", ""), d.get("dates", ""),
-                                    (d.get("report") or {}).get("evidence"), d.get("libcheck"), d.get("replan")), reply_box: reply,
-                approve_btn: gr.update(value=f"Approve plan v{d['replan']['new_version']}" if (d.get("replan") or {}).get("changes")
-                                       else "Save to my calendar"),
-                nosave_btn: gr.update(value=f"Keep plan v{d['replan']['new_version'] - 1}" if (d.get("replan") or {}).get("changes")
-                                      else "Don't save"),
+                                    (d.get("report") or {}).get("evidence"), d.get("libcheck"), d.get("replan"), d.get("report"),
+                                    session_limit(uid)), reply_box: reply,
+                approve_btn: gr.update(value="Approve this change" if (d.get("replan") or {}).get("changes") else "Save to my calendar"),
+                nosave_btn: gr.update(value="Keep my current plan" if (d.get("replan") or {}).get("changes") else "Don't save"),
                 decide_row: gr.update(visible=bool(paused_plan)), changes_row: gr.update(visible=False),
                 share_box: share_html(d["share"]), share_row: gr.update(visible=bool(d["share"])),
                 home_html: greet_html(uid), dash: d, sample_row: gr.update(visible=not has_history(uid)), chat: bubbles,
@@ -5086,7 +5626,8 @@ with gr.Blocks(title="FitPlan") as demo:
         prompt = ("<div><b>&#128197; Put your workouts in your calendar?</b><div style='color:#5B6B82;font-size:14px'>"
                   f"We'll send each workout as a calendar invite to <b>{esc(row['email'])}</b>. You can change or stop it in "
                   "My calendar.</div></div>") if ask_now else ""
-        return {dash_status: line, dash_cal_btn: gr.update(value="Calendar settings" if c else "Connect a calendar"),
+        return {dash_status: line, today_box: today_html(uid),
+                dash_cal_btn: gr.update(value="Calendar settings" if c else "Connect a calendar"),
                 dash_cal_prompt: gr.update(visible=ask_now), dash_cal_prompt_html: prompt}
 
     def add(d, text, who, kind="done", tech_=""):
@@ -5112,7 +5653,8 @@ with gr.Blocks(title="FitPlan") as demo:
             if isinstance(chunk, tuple) and chunk[0] == "error":
                 down = isinstance(chunk[1], ModelUnavailable)
                 msg = FAIL_MESSAGE if down else "Something went wrong, so nothing was saved. Please try again."
-                add(d, msg, "FitPlan", "stop", log.strip()[-200:])
+                add(d, f"What happened (trace {ACTIVE_RUN.get(uid, '')}): stopped safely, no plan saved, calendar untouched",
+                    "FitPlan", "stop", log.strip()[-200:])
                 d["co"] = ("done", "Stopped: " + ("the AI service did not respond" if down else "an error happened")
                            + ". Nothing was saved", d["co"][2])
                 d["chat"].append({"role": "assistant", "content": msg})
@@ -5207,13 +5749,20 @@ with gr.Blocks(title="FitPlan") as demo:
                         d["co"] = ("done", "Asked you which dates to plan", d["co"][2])
                         d["status"] = "needs_dates"
                         d["pending"] = d.get("pending_base") or d.get("asked")
+                    if upd.get("status") == "needs_scope":
+                        d["co"] = ("done", "Asked you which days to change", d["co"][2])
+                        d["status"] = "needs_scope"
+                        d["pending"] = d.get("pending_base") or d.get("asked")
                     if upd.get("reply"):
                         d["reply"] = upd["reply"]
                     if upd.get("status") == "reviewed":
                         d["coach"] = ("ready", "Not needed this time")
                     continue
                 if node == "understand_request":
-                    d["plan_dates"] = (upd["plan_start"], upd["plan_end"]) if upd.get("plan_start") else None
+                    d["quick"] = (upd.get("scope_ask") or {}).get("options") or []
+                    if (upd.get("replan") or {}).get("mode") == "change":
+                        d["change_mode"] = True
+                    d["plan_dates"] = (upd["plan_start"], upd["plan_end"]) if upd.get("plan_start") and not d.get("change_mode") else None
                     d["offer"] = upd.get("plan_offer") or {}
                     if d["plan_dates"]:
                         d["dates"] = range_label(*d["plan_dates"])
@@ -5276,7 +5825,10 @@ with gr.Blocks(title="FitPlan") as demo:
         today = today_for(uid)
         d["today"] = today.isoformat()
         request, extra, base = msg_, {}, msg_
-        if prev and prev.get("status") == "needs_dates" and prev.get("pending"):
+        if prev and prev.get("status") == "needs_scope" and prev.get("pending"):
+            base = prev["pending"]
+            request, extra = base, {"scope_answer": msg_}
+        elif prev and prev.get("status") == "needs_dates" and prev.get("pending"):
             base = prev["pending"]
             if is_yes(msg_) and prev.get("offer"):
                 request, extra = base, {"plan_start": prev["offer"]["start"], "plan_end": prev["offer"]["end"]}
@@ -5284,9 +5836,10 @@ with gr.Blocks(title="FitPlan") as demo:
                 request, extra = follow_up_request(base, msg_), {"date_answer": msg_}
         d["asked"], d["pending_base"] = request, base
         add(d, f"You asked: \u201c{request}\u201d", "You", "done", f"thread_id={tid}")
-        yield {**render(d, uid, show_tech), thread: tid, ask: ""}
+        yield {**render(d, uid, show_tech), thread: tid, ask: "", demo_down: False, demo_bad: False, demo_stale: False,
+               demo_tool: False}
         payload = {"session_user": uid, "athlete_id": uid, "request": request, "revisions": 0, "plan_start": "", "plan_end": "",
-                   "date_answer": "", "today": today.isoformat(), **extra}
+                   "date_answer": "", "scope_answer": "", "today": today.isoformat(), "sim": DEMO.pop(uid, {}), **extra}
         if dates:
             payload.update(plan_start=dates[0], plan_end=dates[1])
         for out in stream_graph(uid, tid, payload, d, show_tech):
@@ -5336,7 +5889,7 @@ with gr.Blocks(title="FitPlan") as demo:
                dash_replan_row: gr.update(visible=False), cal_replan_row: gr.update(visible=False)}
         payload = {"session_user": uid, "athlete_id": uid, "request": "Review my upcoming days after my new check-in",
                    "replan_request": True, "revisions": 0, "plan_start": "", "plan_end": "", "date_answer": "",
-                   "today": today.isoformat()}
+                   "today": today.isoformat(), "sim": DEMO.pop(uid, {})}
         for out in stream_graph(uid, tid, payload, d, show_tech):
             yield out
 
@@ -5504,6 +6057,7 @@ with gr.Blocks(title="FitPlan") as demo:
                                       decide_row, changes_row, fb, share_box, share_row, other_page, approve_btn, nosave_btn,
                                       dash_replan_row, dash_replan_html, cal_replan_row, cal_replan_html,
                                       tr_box, tr_run, tr_table, tr_csv, tr_json,
+                                      today_box, agent_map, quick_row, q1, q2, q3, demo_down, demo_bad, demo_stale, demo_tool,
                                       app_nav, nav_dash, nav_comm, nav_priv, nav_data, nav_cal, nav_prog, nav_prof, sample_row,
                                       cal_rid, cal_plan, cal_week, cal_day, cal_day_box, cal_day_head, cal_items, cal_sleep,
                                       cal_sore, cal_rpe, cal_watch_row, cal_rhr, cal_hrv, cal_msg, cal_result, cal_share_box,
@@ -5573,6 +6127,20 @@ with gr.Blocks(title="FitPlan") as demo:
     tech.change(lambda d, t: feed_html((d or {}).get("feed", []), t), [dash, tech], feed_box)
     approve_btn.click(lambda uid, tid, d, t: (yield from on_decide(True, "", uid, tid, d, t)), [user, thread, dash, tech], ALL)
     dash_replan_go.click(lambda uid, t: (yield from start_replan(uid, t)), [user, tech], ALL)
+    for qb in (q1, q2, q3):
+        qb.click(lambda label, uid, t, d: (yield from on_ask(label, uid, t, None, d)), [qb, user, tech, dash], ALL)
+    today_more.click(lambda uid, t, d: (yield from on_ask("Add more workouts for today", uid, t, None, d)), [user, tech, dash], ALL)
+    today_open.click(lambda uid: calendar_page(uid), user, ALL)
+
+    def demo_set(uid, down, bad, stale, tool):
+        flags = {k: v for k, v in [("model_down", down), ("bad_output", bad), ("stale", stale), ("tool_fail", tool)] if v}
+        if flags:
+            DEMO[uid] = flags
+        else:
+            DEMO.pop(uid, None)
+
+    for cb in (demo_down, demo_bad, demo_stale, demo_tool):
+        cb.input(demo_set, [user, demo_down, demo_bad, demo_stale, demo_tool], None)
     cal_replan_go.click(lambda uid, t: (yield from start_replan(uid, t)), [user, tech], ALL)
     dash_replan_keep.click(keep_plan, user, ALL)
     cal_replan_keep.click(keep_plan, user, ALL)
@@ -5780,7 +6348,7 @@ with gr.Blocks(title="FitPlan") as demo:
                        if r.get("plan_day") == f"{plan['plan_id']}:{idx}" and r["status"] in ("approved", "outdated")), None)
         out = {**show("calendar"), cal_plan: gr.update(choices=[(plan_label(p_), p_["plan_id"]) for p_ in plans], value=plan["plan_id"]),
                cal_week: week_html(plan), cal_day: gr.update(choices=[(day_label(x), str(i)) for i, x in enumerate(days)], value=str(idx)),
-               cal_day_box: gr.update(visible=True), cal_day_head: day_head_html(d, today_for(uid).isoformat()),
+               cal_day_box: gr.update(visible=True), cal_day_head: day_head_html(d, today_for(uid).isoformat(), plan),
                cal_items: gr.update(choices=[it["label"] for it in d["items"]], value=(ck or {}).get("done_labels", []),
                                     visible=not d["rest"]),
                cal_sleep: (ck or {}).get("sleep", 7.5), cal_sore: (ck or {}).get("soreness", 2), cal_rpe: (ck or {}).get("rpe", 8),
