@@ -1310,16 +1310,20 @@ def calendar_sync(uid):
                                  (uid, r["plan_id"], r["day_idx"]))
         have = {(r["plan_id"], r["day_idx"]): r["event_id"] for r in old if (r["plan_id"], r["day_idx"]) in want}
         for (pid, i), (p_, ev) in want.items():
-                eid = have.get((pid, i))
-                if eid:
+            eid = have.get((pid, i))
+            if eid:
+                try:
                     google_call("PATCH", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events/{eid}", token=access, body=ev)
                     moved += 1
-                else:
-                    eid = google_call("POST", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events", token=access, body=ev)["id"]
-                    added += 1
-                    with db() as conn:
-                        conn.execute("INSERT OR REPLACE INTO google_events VALUES (?,?,?,?,?)",
-                                     (uid, p_["plan_id"], p_["week_start"], i, eid))
+                    continue
+                except RuntimeError as e:
+                    if not re.search(r"said (404|410)", str(e)):
+                        raise
+            eid = google_call("POST", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events", token=access, body=ev)["id"]
+            added += 1
+            with db() as conn:
+                conn.execute("INSERT OR REPLACE INTO google_events VALUES (?,?,?,?,?)",
+                             (uid, p_["plan_id"], p_["week_start"], i, eid))
         now = now_for(uid).isoformat(timespec="seconds")
         with db() as conn:
             conn.execute("UPDATE google_links SET last_sync=?, last_error=NULL WHERE user_id=?", (now, uid))
@@ -1331,6 +1335,8 @@ def calendar_sync(uid):
         with db() as conn:
             conn.execute("UPDATE google_links SET last_error=? WHERE user_id=?", (str(e)[:200], uid))
         print(f"  [calendar] sync failed for {uid}: {str(e)[:200]}")
+        if "invalid_grant" in str(e):
+            return False, "Your Google sign-in has expired. Press Disconnect, then connect Google Calendar again."
         return False, "Google Calendar didn't answer. Try 'Sync now' in a minute, or disconnect and connect again."
 
 
@@ -1894,6 +1900,26 @@ def read_traces(actor, owner, run_id=None):
         cur = trace_conn.execute(q + " ORDER BY id", args)
         cols = [c[0] for c in cur.description]
         return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def trace_frame(uid, run_id):
+    rows = read_traces(("member", uid), uid, run_id) if run_id else []
+    return pd.DataFrame([[r["time"][11:19], r["agent"], r["action"], r["evidence"] or ""] for r in rows]
+                        or [["", "", "(pick a run)", ""]], columns=["Time", "Agent / step", "What happened", "Evidence used"])
+
+
+def trace_files(uid, run_id):
+    rows = read_traces(("member", uid), uid, run_id) if run_id else []
+    if not rows:
+        return None, None
+    folder = os.path.join(tempfile.gettempdir(), "fitplan_traces", uid)
+    os.makedirs(folder, exist_ok=True)
+    keep = ["run_id", "time", "agent", "action", "evidence", "kind"]
+    csv_path, json_path = os.path.join(folder, f"{run_id}.csv"), os.path.join(folder, f"{run_id}.json")
+    pd.DataFrame([{k: r[k] for k in keep} for r in rows]).to_csv(csv_path, index=False)
+    with open(json_path, "w") as f:
+        json.dump([{k: r[k] for k in keep} for r in rows], f, indent=1)
+    return csv_path, json_path
 
 
 def run_list(actor, owner):
@@ -2552,7 +2578,7 @@ def coach_answer(state: PlanState) -> PlanState:
     uid = state["athlete_id"]
     profile = {k: v["value"] for k, v in state.get("memories", {}).items()}
     with contextlib.redirect_stdout(io.StringIO()):
-        h = get_training_history.invoke({"athlete_id": uid})
+        h = safe_history(uid)
     training = {k: h.get(k) for k in ["sessions_planned", "sessions_completed", "volume_last_week_kg"]} if h.get("has_history") else "none logged"
     plan_ctx, lifts, sources = own_data(uid, state_today(state))
     text = llm_call(llm, COACH_PROMPT.format(profile=json.dumps(profile), member=json.dumps(state.get("member") or {}),
@@ -2562,6 +2588,14 @@ def coach_answer(state: PlanState) -> PlanState:
         text = text.strip() + "\n\n*Sources: " + " · ".join(sources) + "*"
     print(f"  [coach_answer] topic={state['understanding'].get('topic')} -> answered ({len(text.split())} words), nothing stored")
     return {"status": "answered", "route": "coach_answer", "reply": text.strip(), "last_step": "coach_answer"}
+
+
+def safe_history(uid):
+    try:
+        return get_training_history.invoke({"athlete_id": uid})
+    except Exception as e:
+        trace(uid, "Tools", f"Tool failed: training history ({type(e).__name__})", "continued without it", kind="error")
+        return {"has_history": True, "unavailable": True}
 
 
 def own_data(uid, today):
@@ -3609,7 +3643,7 @@ def plan_work(state):
     if u.get("pain_or_injury"):
         return ["safety_response"], "the member mentioned pain or a medical condition, so the safety rule applies", "safety rule (code)"
     with contextlib.redirect_stdout(io.StringIO()):
-        has_history = get_training_history.invoke({"athlete_id": state["athlete_id"]})["has_history"]
+        has_history = safe_history(state["athlete_id"]).get("has_history", True)
     out = parse_json(llm_call(llm, COORDINATOR_PROMPT.format(
         request=state["request"], has_history=has_history,
         understanding=json.dumps({k: u.get(k) for k in ["wants_plan", "asks_question", "topic"]})), "coordinator").content)
@@ -4331,10 +4365,10 @@ def plan_html(plan_md, status, feedback="", dates="", evidence=None, checks=None
         rest = bool(re.search(r"\brest\b", sess.lower())) or ex.strip() in ("", "-")
         items = "<br>".join(esc(unbold(p.strip())) for p in re.split(r"\s*;\s*", ex) if p.strip() and p.strip() != "-")
         changed = next((c for c in (replan or {}).get("changes", []) if _row_date([day], date.fromisoformat(c["date"]))), None)
-        why = "" if rest else why_html(unbold(day), f"{sess} {ex} {rep}", evidence, (report or {}).get("findings"), checks,
+        day_why = "" if rest else why_html(unbold(day), f"{sess} {ex} {rep}", evidence, (report or {}).get("findings"), checks,
                                        (replan or {}).get("reason") if changed else None)
         cards += (f"<div class='dcard {'rest' if rest else ''}'><div class='d'>{esc(unbold(day))}<span>{'' if rest else esc(unbold(rep))}</span></div>"
-                  f"<div class='ss'>{esc(unbold(sess))}</div><div class='ex'>{items or 'Recover, walk, stretch'}</div>{why}</div>")
+                  f"<div class='ss'>{esc(unbold(sess))}</div><div class='ex'>{items or 'Recover, walk, stretch'}</div>{day_why}</div>")
     if not rows:
         cards = f"<div style='white-space:pre-wrap'>{esc(unbold(plan_md))}</div>"
     st = {"pending": ("wait", "Waiting for your OK"), "saved": ("saved", "Saved to your calendar"),
@@ -4434,26 +4468,6 @@ def today_html(uid):
         ring = f"<div class='ring3d'><div><b>--</b><span>rest score</span></div></div><div class='tsmall'>No check-in yet · now {clock(n.isoformat())}</div>"
     return (f"<div class='today3d'><div class='tcard3d'><div class='tk'>{('TODAY · ' + f'{t:%a %-d %b}').upper()}</div><h3>{head}</h3>"
             f"<div class='tsub'>{sub}</div><div class='tpills'>{pill_html}</div></div><div class='tring'>{ring}</div></div>")
-
-
-def trace_frame(uid, run_id):
-    rows = read_traces(("member", uid), uid, run_id) if run_id else []
-    return pd.DataFrame([[r["time"][11:19], r["agent"], r["action"], r["evidence"] or ""] for r in rows]
-                        or [["", "", "(pick a run)", ""]], columns=["Time", "Agent / step", "What happened", "Evidence used"])
-
-
-def trace_files(uid, run_id):
-    rows = read_traces(("member", uid), uid, run_id) if run_id else []
-    if not rows:
-        return None, None
-    folder = os.path.join(tempfile.gettempdir(), "fitplan_traces", uid)
-    os.makedirs(folder, exist_ok=True)
-    keep = ["run_id", "time", "agent", "action", "evidence", "kind"]
-    csv_path, json_path = os.path.join(folder, f"{run_id}.csv"), os.path.join(folder, f"{run_id}.json")
-    pd.DataFrame([{k: r[k] for k in keep} for r in rows]).to_csv(csv_path, index=False)
-    with open(json_path, "w") as f:
-        json.dump([{k: r[k] for k in keep} for r in rows], f, indent=1)
-    return csv_path, json_path
 
 
 def share_html(rec):
@@ -5914,6 +5928,13 @@ with gr.Blocks(title="FitPlan") as demo:
                          checker=("done", "Report finished and handed over"), coach=("done", "Plan ready for you to review"))
                 if "approve_share" in st.next and v.get("share_rid"):
                     d["share"] = gateway._get(v["share_rid"])
+                for task in st.tasks:
+                    for it in task.interrupts or ():
+                        p = it.value or {}
+                        if p.get("kind") == "plan":
+                            d["libcheck"], d["replan"] = p.get("library_check") or [], p.get("replan") or {}
+                            d["plan"], d["dates"] = p.get("plan") or d["plan"], p.get("dates") or d["dates"]
+                            d["report"] = p.get("report") or d["report"]
                 add(d, "Reloaded your conversation from the saved file", "FitPlan", "done", f"app.get_state(thread_id={tid})")
         return {**show("home"), **render(d, uid, False), top: topbar(uid)}
 
