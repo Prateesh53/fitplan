@@ -1,10 +1,6 @@
-# FitPlan: an AI training team with shared memory
-# ITS 58100 - Agentic AI | Fall 2026 | Project 2
+# FitPlan - Final Project
+# ITS 58100 Agentic AI, Fall 2026
 # Team: Prateesh Kuruba, Charan Kumar Vemuri
-#
-# Runs in Google Colab, Jupyter, VS Code, or as a plain script (python project2_fitplan.py).
-# Provide a DeepSeek key as an environment variable or Colab secret named DEEPSEEK_API_KEY.
-# app.py - the FitPlan app only (no test cases). Run: python app.py, then open http://127.0.0.1:7860
 
 
 # ==========================================================================
@@ -28,6 +24,7 @@ import pandas as pd
 
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, RemoveMessage
+from langgraph.errors import GraphInterrupt
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages, REMOVE_ALL_MESSAGES
@@ -42,8 +39,6 @@ from langchain_deepseek import ChatDeepSeek
 # ==========================================================================
 # Cell 3 - Load the API key
 # ==========================================================================
-# > The key is never written in the code: environment variable, then Colab
-# > secret, then a hidden prompt.
 key = os.environ.get("DEEPSEEK_API_KEY")
 if not key:
     try:
@@ -63,7 +58,6 @@ print("API key loaded:", bool(os.environ.get("DEEPSEEK_API_KEY")))
 # ==========================================================================
 # Cell 4 - Model check
 # ==========================================================================
-# > Both agents use the same model at temperature 0. A failed check stops the run.
 MODEL_NAME = "deepseek-v4-flash"
 llm = ChatDeepSeek(model=MODEL_NAME, temperature=0)
 try:
@@ -74,23 +68,39 @@ except Exception as e:
     raise RuntimeError("Model check failed - fix the API key or model name, then run again.") from e
 
 
+class ModelUnavailable(Exception):
+    pass
+
+
+FAIL_MESSAGE = ("Sorry, the AI service did not respond, so nothing was changed or saved. "
+                "Please try again in a minute.")
+
+
+SIMULATE = {"model_down": False, "bad_output": set()}
+MODEL_TRIES = 2
+
+
+def llm_call(model, prompt, site=""):
+    if SIMULATE["model_down"]:
+        raise ModelUnavailable(f"simulated failure: the AI service did not respond ({site})")
+    if site in SIMULATE["bad_output"]:
+        return AIMessage(content="sorry, I cannot do that {not json")
+    last = None
+    for attempt in range(MODEL_TRIES):
+        try:
+            return model.invoke(prompt)
+        except Exception as e:
+            last = e
+            time.sleep(1 + attempt)
+    raise ModelUnavailable(f"the AI service did not respond after {MODEL_TRIES} tries ({site}): {type(last).__name__}")
+
+
 # ==========================================================================
 # Cell 5 - The data folder and synthetic training data
 # ==========================================================================
-# > NEW: everything FitPlan saves lives in ONE folder, fitplan_data/, so it is easy
-# > to show where each file is:
-# >   fitplan_users.db        accounts and profiles
-# >   fitplan_memory.db       private memory + the shared workout library (LangGraph store)
-# >   fitplan_checkpoints.db  conversations in progress (LangGraph checkpointer)
-# >   workout_log.csv, daily_metrics.csv, exercise_library.csv  training data
-# > In Colab the folder is on Google Drive (MyDrive/FitPlan_data), so rerunning the
-# > notebook never loses accounts, profiles, memory or shared workouts.
-# > Set FITPLAN_DATA to choose another folder (for example on Hugging Face later).
-# > There are NO demo accounts. The tests (Cells 18-21) create two temporary TEST members
-# > with invented training data and remove them again in Cell 22.
-ON_SPACE = bool(os.environ.get("SPACE_ID"))        # Hugging Face sets SPACE_ID inside a Space
-ON_RENDER = bool(os.environ.get("RENDER"))          # Render sets RENDER=true on its servers
-ON_HOSTED = ON_SPACE or ON_RENDER                   # a web host: listen on 0.0.0.0 and the PORT it gives
+ON_SPACE = bool(os.environ.get("SPACE_ID"))
+ON_RENDER = bool(os.environ.get("RENDER"))
+ON_HOSTED = ON_SPACE or ON_RENDER
 
 
 def pick_data_dir():
@@ -99,7 +109,7 @@ def pick_data_dir():
     if ON_SPACE:
         return "/data/fitplan_data" if os.path.isdir("/data") else os.path.abspath("fitplan_data")
     try:
-        from google.colab import drive          # only exists inside Colab
+        from google.colab import drive
         if not os.path.exists("/content/drive/MyDrive"):
             drive.mount("/content/drive")
         return "/content/drive/MyDrive/FitPlan_data"
@@ -119,18 +129,13 @@ USERS_DB = os.path.join(DATA_DIR, "fitplan_users.db")
 MEMORY_DB = os.path.join(DATA_DIR, "fitplan_memory.db")
 CHECKPOINT_DB = os.path.join(DATA_DIR, "fitplan_checkpoints.db")
 
-# --- Hugging Face: keep a copy of the data folder in a PRIVATE dataset --------------------
-# > A free Space loses its files when it restarts. If FITPLAN_BACKUP_REPO is set (for example
-# > "your-name/fitplan-data") and the Space has an HF_TOKEN secret with write access, FitPlan
-# > restores the files from that dataset when it starts and uploads a safe copy every 2 minutes
-# > (only when something changed). Colab and your own computer don't need this.
 import shutil
 import tempfile
 import threading
 import atexit
 
 BACKUP_REPO = os.environ.get("FITPLAN_BACKUP_REPO", "").strip()
-BACKUP_TEST_DIR = os.environ.get("FITPLAN_BACKUP_TEST_DIR")       # tests only: a local folder instead of Hugging Face
+BACKUP_TEST_DIR = os.environ.get("FITPLAN_BACKUP_TEST_DIR")
 BACKUP_EVERY = int(os.environ.get("FITPLAN_BACKUP_SECONDS", "120"))
 BACKUP_FILES = ["fitplan_users.db", "fitplan_memory.db", "fitplan_checkpoints.db", "workout_log.csv", "daily_metrics.csv"]
 BACKUP_ON = bool(BACKUP_REPO or BACKUP_TEST_DIR)
@@ -143,7 +148,6 @@ def _hf_api():
 
 
 def restore_backup():
-    """Copy the saved files into the data folder when the app starts (only into an empty folder)."""
     if not BACKUP_ON:
         return "no backup set up"
     if os.path.exists(USERS_DB):
@@ -162,7 +166,6 @@ def restore_backup():
 
 
 def backup_now(reason="scheduled"):
-    """Take a consistent copy of each database (SQLite backup API) and upload it if anything changed."""
     if not BACKUP_ON:
         return "no backup set up"
     with _backup_state["lock"]:
@@ -211,7 +214,7 @@ if BACKUP_ON:
         print(f"Backup restore failed ({type(e).__name__}: {str(e)[:150]}). Check HF_TOKEN and FITPLAN_BACKUP_REPO.")
     threading.Thread(target=_backup_loop, daemon=True).start()
     atexit.register(lambda: backup_now("app closing"))
-    if ON_HOSTED:                    # a web host stops the app with SIGTERM: save once more before closing
+    if ON_HOSTED:
         import signal
 
         def _save_and_exit(*_):
@@ -221,11 +224,10 @@ if BACKUP_ON:
                 os._exit(0)
         signal.signal(signal.SIGTERM, _save_and_exit)
 
-DATA_START = pd.Timestamp("2026-10-26")   # Monday of week 1 (4 weeks of data)
+DATA_START = pd.Timestamp("2026-10-26")
 WEEKS = 4
 DAY = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6}
 
-# Each lift: (session, day, sets, target reps, weight per week in kg, RPE per week)
 PROGRAM_A = {
     "barbell bench press":     ("Push", "Mon", 3, 6,  [80, 82.5, 85, 85],      [7.5, 8, 8.5, 9.5]),
     "overhead press":          ("Push", "Mon", 3, 8,  [50, 50, 50, 50],        [9, 9, 9.5, 9.5]),
@@ -240,16 +242,15 @@ PROGRAM_A = {
     "leg press":               ("Legs", "Sat", 3, 12, [160, 170, 180, 180],    [8, 8, 8.5, 8.5]),
     "seated leg curl":         ("Legs", "Sat", 3, 12, [45, 47.5, 50, 50],      [8, 8, 8, 8.5]),
 }
-MISSED_A = {(3, "Fri")}           # week 4: missed Friday's pull session
+MISSED_A = {(3, "Fri")}
 PROGRAM_B = {
     "goblet squat":          ("Full body", "Mon", 3, 10, [16, 18, 20, 20],     [7, 7.5, 8, 8]),
     "dumbbell bench press":  ("Full body", "Wed", 3, 10, [14, 16, 16, 18],     [7.5, 8, 8, 8.5]),
     "lat pulldown":          ("Full body", "Fri", 3, 10, [35, 37.5, 40, 40],   [7.5, 8, 8, 8]),
 }
-TEST_IDS = ["test-member-A", "test-member-B"]     # temporary test members, removed in Cell 22
+TEST_IDS = ["test-member-A", "test-member-B"]
 
 def program_rows(uid, program, missed, start):
-    """Four weeks of logged sets for one member, following a program (all values invented)."""
     out = []
     for w in range(WEEKS):
         for ex, (session, day, sets, reps, kg, rpe) in program.items():
@@ -265,8 +266,6 @@ def program_rows(uid, program, missed, start):
 
 
 def sample_metrics(uid, start, watch):
-    """Four weeks of daily check-ins. With a watch: HRV and resting heart rate too; the last
-    3 days show short sleep, so the rest score is not green."""
     out = []
     for d in range(WEEKS * 7):
         day_str = (start + pd.Timedelta(days=d)).date().isoformat()
@@ -288,20 +287,17 @@ rows = program_rows("test-member-A", PROGRAM_A, MISSED_A, DATA_START) + \
     program_rows("test-member-B", PROGRAM_B, set(), DATA_START)
 
 def write_keeping_users(new_df, path):
-    """Rewrite the test members' rows but keep rows logged by real app users."""
     if os.path.exists(path):
         old = pd.read_csv(path)
         new_df = pd.concat([new_df, old[~old["athlete_id"].isin(TEST_IDS)]], ignore_index=True)
     new_df.to_csv(path, index=False)
 
 
-# Recovery data. Member A wears a watch (HRV, resting HR); member B has no watch.
 metrics = []
 for _a, _b in zip(sample_metrics("test-member-A", DATA_START, True), sample_metrics("test-member-B", DATA_START, False)):
     metrics += [_a, _b]
 
 def write_test_history():
-    """(Re)write the test members' invented workouts and check-ins; real members' rows are kept."""
     write_keeping_users(pd.DataFrame(rows), LOG_PATH)
     write_keeping_users(pd.DataFrame(metrics), METRICS_PATH)
 
@@ -362,14 +358,11 @@ print(f"  exercise_library.csv: {len(library)} exercises")
 # ==========================================================================
 # Cell 6 - Tools 1 and 2: training history and recovery
 # ==========================================================================
-# > Unchanged from Project 1. The Progress Checker agent uses both.
 def to_py(obj):
-    """Turn numpy numbers into plain Python ones so they can be saved."""
     return json.loads(json.dumps(obj, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
 
 
 def e1rm(weight, reps):
-    """Epley estimate of a one-rep max."""
     return round(weight * (1 + reps / 30), 1) if reps > 0 else 0.0
 
 
@@ -423,7 +416,6 @@ def _num(v):
 
 
 def readiness_score(day, hrv_b, rhr_b):
-    """Readiness heuristic: HRV 0.35, sleep 0.25, resting HR 0.20, soreness 0.20 (no watch: sleep + soreness)."""
     clamp = lambda x: max(0.0, min(100.0, x))
     parts = [(0.25, clamp(100 * _num(day["sleep_hours"]) / 8)),
              (0.20, clamp(100 * (5 - _num(day["soreness_1_5"])) / 4))]
@@ -435,27 +427,66 @@ def readiness_score(day, hrv_b, rhr_b):
     return round(sum(w * x for w, x in parts) / sum(w for w, _ in parts))
 
 
+STALE_AFTER_DAYS = 2
+SAFER_ZONE = {"green": "yellow", "yellow": "red", "red": "red"}
+ZONE_GUIDANCE = {"green": "train as planned",
+                 "yellow": "train, but cut the first session's volume by about 20% and avoid max attempts",
+                 "red": "replace the first session with recovery or mobility work"}
+
+
+def member_today(athlete_id):
+    try:
+        return today_for(athlete_id)
+    except NameError:
+        return date.today()
+
+
+def recovery_conflicts(today, hrv_b, rhr_b):
+    out = []
+    sleep, sore = _num(today["sleep_hours"]), _num(today["soreness_1_5"])
+    hrv, rhr = _num(today["hrv_ms"]), _num(today["resting_hr"])
+    if sleep is not None and sore is not None and sleep >= 7.5 and sore >= 4:
+        out.append(f"sleep was good ({sleep:g} h) but soreness is {sore:g}/5")
+    if hrv is not None and hrv_b and sore is not None and hrv < 0.8 * hrv_b and sore <= 2:
+        out.append(f"watch HRV is low ({hrv:g} ms vs {hrv_b:.0f} usual) but you reported feeling fresh")
+    if rhr is not None and rhr_b and sore is not None and rhr >= rhr_b + 8 and sore <= 2:
+        out.append(f"resting heart rate is high ({rhr:g} vs {rhr_b:.0f} usual) but you reported feeling fresh")
+    return out
+
+
 @tool
 def get_recovery_status(athlete_id: str) -> dict:
-    """Today's readiness (0-100) from sleep, resting heart rate, HRV and soreness."""
+    """Today's readiness (0-100) from sleep, resting heart rate, HRV and soreness, with how far the data can be trusted."""
     m = pd.read_csv(METRICS_PATH)
-    m = m[m["athlete_id"] == athlete_id]
+    m = m[(m["athlete_id"] == athlete_id) & (m["date"].astype(str) <= member_today(athlete_id).isoformat())]
     if m.empty:
-        return {"athlete_id": athlete_id, "has_data": False}
+        return {"athlete_id": athlete_id, "has_data": False, "trust": "missing", "zone": "yellow",
+                "data_note": "no check-ins yet, so the plan stays moderate",
+                "guidance": "no recovery data: keep the first session moderate and avoid max attempts"}
     m = m.sort_values("date")
     base = m.iloc[:-3] if len(m) > 3 else m
     today = m.iloc[-1]
     hrv_b, rhr_b = _num(base["hrv_ms"].mean()), _num(base["resting_hr"].mean())
     score = readiness_score(today, hrv_b, rhr_b)
-    zone = "green" if score >= 67 else "yellow" if score >= 34 else "red"
+    raw_zone = "green" if score >= 67 else "yellow" if score >= 34 else "red"
+    age = (member_today(athlete_id) - date.fromisoformat(str(today["date"]))).days
+    conflicts = recovery_conflicts(today, hrv_b, rhr_b)
+    if age > STALE_AFTER_DAYS:
+        trust, zone = "out of date", SAFER_ZONE[raw_zone] if raw_zone == "green" else raw_zone
+        note = f"last check-in is {age} days old ({today['date']}), so the plan keeps volume moderate"
+    elif conflicts:
+        trust, zone = "conflicting", SAFER_ZONE[raw_zone]
+        note = "; ".join(conflicts) + ", so the plan follows the safer value"
+    else:
+        trust, zone = "trusted", raw_zone
+        note = f"check-in from {today['date']} is fresh"
     return to_py({
         "athlete_id": athlete_id, "has_data": True, "date": today["date"],
-        "readiness": score, "zone": zone,
+        "readiness": score, "zone": zone, "raw_zone": raw_zone, "trust": trust, "age_days": age,
+        "conflicts": conflicts, "data_note": note,
         "sleep_hours": _num(today["sleep_hours"]), "hrv_ms": _num(today["hrv_ms"]),
         "resting_hr": _num(today["resting_hr"]), "soreness_1_5": _num(today["soreness_1_5"]),
-        "guidance": {"green": "train as planned",
-                     "yellow": "train, but cut the first session's volume by about 20% and avoid max attempts",
-                     "red": "replace the first session with recovery or mobility work"}[zone],
+        "guidance": ZONE_GUIDANCE[zone],
     })
 
 
@@ -467,7 +498,6 @@ print("Recovery test-member-A:", get_recovery_status.invoke({"athlete_id": "test
 # ==========================================================================
 # Cell 7 - Tools 3 and 4: progression targets and exercise search
 # ==========================================================================
-# > Unchanged from Project 1. The Plan Coach chooses when to call them.
 LOWER = {"quads", "hamstrings", "glutes", "calves"}
 
 
@@ -535,10 +565,6 @@ for t in get_progression_targets.invoke({"athlete_id": "test-member-A"})[:4]:
 # ==========================================================================
 # Cell 8 - Accounts and profiles (SQLite: fitplan_users.db)
 # ==========================================================================
-# > Passwords are never stored: only a salted PBKDF2-SHA256 hash. NEW profile fields:
-# > exercise preferences, units, fitness watch, and permission for the AI team to
-# > suggest sharing workouts. NEW: last sign-in time and sign-in count (for the members list
-# > and the admin page). The two TEST members get a random password nobody knows.
 MIN_AGE = 16
 DEFAULT_TIME, DEFAULT_TZ = "18:30", "America/Chicago"
 TIMEZONES = ["America/Chicago", "America/New_York", "America/Denver", "America/Los_Angeles", "Asia/Kolkata",
@@ -583,10 +609,10 @@ with db() as conn:
     have = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
     for col, kind in [("last_login", "TEXT"), ("login_count", "INTEGER DEFAULT 0"),
                       ("email_verified", "INTEGER DEFAULT 0"), ("verified_at", "TEXT")]:
-        if col not in have:                 # older database files get the new columns added
+        if col not in have:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {kind}")
     have = {r[1] for r in conn.execute("PRAGMA table_info(profiles)")}
-    for col, kind in [("workout_time", "TEXT"), ("timezone", "TEXT")]:     # NEW: for Google Calendar events
+    for col, kind in [("workout_time", "TEXT"), ("timezone", "TEXT")]:
         if col not in have:
             conn.execute(f"ALTER TABLE profiles ADD COLUMN {col} {kind}")
 
@@ -598,7 +624,6 @@ def hash_password(password, salt=None):
 
 
 def password_problems(password, confirm=None):
-    """Plain-language rules shown live under the password box."""
     p = password or ""
     return {"length": len(p) >= 8,
             "mix": bool(re.search(r"[A-Za-z]", p) and re.search(r"\d", p)),
@@ -606,7 +631,6 @@ def password_problems(password, confirm=None):
 
 
 def create_account(name, email, password, confirm, agree=True):
-    """Returns (ok, message, user_id). The username is the part of the email before @."""
     name, email = (name or "").strip(), (email or "").strip().lower()
     if not name:
         return False, "Please tell us your name.", None
@@ -635,7 +659,6 @@ def create_account(name, email, password, confirm, agree=True):
 
 
 def login(username_or_email, password):
-    """Returns (ok, message, user_id)."""
     key_ = (username_or_email or "").strip()
     if not key_ or not password:
         return False, "Please enter your email or username and your password.", None
@@ -659,7 +682,6 @@ def calc_age(dob):
 
 
 def to_metric(units, height, weight):
-    """The form accepts cm/kg or ft/lb; the database always stores cm and kg."""
     h, w = float(height), float(weight)
     if units == "ft and lb":
         return round(h * 30.48, 1), round(w * 0.4536, 1)
@@ -668,7 +690,6 @@ def to_metric(units, height, weight):
 
 def save_profile(user_id, name, dob, sex, units, height, weight, goal, level, days, minutes,
                  equipment, split, prefs, watch, consent, share_ok, workout_time=None, tz=None):
-    """Validate and save the profile form. Returns (ok, message)."""
     age = calc_age(dob)
     if not (name or "").strip():
         return False, "Please enter a profile name."
@@ -728,7 +749,6 @@ def member_name(uid):
 
 
 def create_test_member(user_id, name, *profile):
-    """A temporary member used only by the tests. Random password: nobody can sign in as it."""
     with db() as conn:
         if conn.execute("SELECT 1 FROM users WHERE user_id=?", (user_id,)).fetchone():
             return
@@ -762,19 +782,6 @@ print("Validation:", create_account("", "x", "a", "b")[1], "|", create_account("
 # ==========================================================================
 # Cell 8b - Emails: a 6-digit code to verify the email, and "reset your password" (Gmail API)
 # ==========================================================================
-# > FitPlan sends real emails from one Gmail account through the Gmail API (HTTPS, so it also
-# > works on Render, where normal email sending is blocked). Secrets, never in the code:
-# >   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET  the Google Cloud "Web application" client
-# >   GMAIL_SENDER, GMAIL_REFRESH_TOKEN       the sending Gmail and its long-lasting key
-# >                                           (made once with the /google/sender page, Cell 8c)
-# > Older options still work: Brevo (BREVO_API_KEY) or a Gmail App password over SMTP
-# > (FITPLAN_EMAIL + FITPLAN_EMAIL_PASSWORD; blocked on Render).
-# > Email check: at sign-up FitPlan emails a 6-digit code. Only its SHA-256 hash is stored, it
-# > works once, for 15 minutes, 5 tries at most, 5 codes per hour. The account opens after the
-# > code is entered. When email isn't set up at all, the check is skipped.
-# > Reset links: random token, only its SHA-256 hash is stored, valid 30 minutes,
-# > works once, at most 3 requests per hour per email. Every email is logged
-# > (who, what kind, sent or failed) in fitplan_users.db, table "emails".
 import smtplib
 import threading
 from datetime import timedelta
@@ -798,11 +805,11 @@ def secret(name):
 GOOGLE_CLIENT_ID = secret("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = secret("GOOGLE_CLIENT_SECRET")
 GMAIL_REFRESH_TOKEN = secret("GMAIL_REFRESH_TOKEN")
-GOOGLE_FAKE = os.environ.get("FITPLAN_GOOGLE_FAKE") == "1"     # offline tests: a pretend Google (Cell 8c)
+GOOGLE_FAKE = os.environ.get("FITPLAN_GOOGLE_FAKE") == "1"
 EMAIL_FROM = secret("GMAIL_SENDER") or secret("FITPLAN_EMAIL")
 EMAIL_PASSWORD = secret("FITPLAN_EMAIL_PASSWORD").replace(" ", "")
-BREVO_KEY = secret("BREVO_API_KEY")                             # Hugging Face: Gmail is blocked there, Brevo works over HTTPS
-EMAIL_TEST_DIR = os.environ.get("FITPLAN_EMAIL_TEST_DIR")      # tests only: save emails as files instead of sending
+BREVO_KEY = secret("BREVO_API_KEY")
+EMAIL_TEST_DIR = os.environ.get("FITPLAN_EMAIL_TEST_DIR")
 
 
 def pick_email_way():
@@ -823,7 +830,6 @@ CODE_MINUTES, CODE_TRIES, CODES_PER_HOUR = 15, 5, 5
 
 
 def google_call(method, url, token=None, form=None, body=None):
-    """One HTTPS call to Google (token, Gmail or Calendar). Returns the JSON answer; raises on an error."""
     if GOOGLE_FAKE:
         return FAKE_GOOGLE.handle(method, url, token, form, body)
     import urllib.request
@@ -847,7 +853,6 @@ def google_call(method, url, token=None, form=None, body=None):
 
 
 def google_access_token(refresh_token):
-    """Swap a long-lasting refresh token for a one-hour access token."""
     return google_call("POST", "https://oauth2.googleapis.com/token",
                        form={"client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
                              "refresh_token": refresh_token, "grant_type": "refresh_token"})["access_token"]
@@ -860,7 +865,6 @@ def log_email(to, kind, subject, status):
 
 
 def email_page(title, lines, button=None):
-    """A small, plain HTML email that also reads well as text."""
     body = "".join(f"<p style='margin:0 0 12px'>{l}</p>" for l in lines)
     btn = (f"<p style='margin:20px 0'><a href='{button[1]}' style='background:#2563EB;color:#fff;padding:12px 20px;"
            f"border-radius:8px;text-decoration:none;font-weight:600'>{button[0]}</a></p>") if button else ""
@@ -872,8 +876,6 @@ def email_page(title, lines, button=None):
 
 
 def send_email(to, kind, subject, text, html_body, ics=None):
-    """Send one email. Returns (ok, status). Never raises, so a mail problem never breaks the app.
-    ics = (calendar text, "REQUEST" or "CANCEL") adds a calendar invite that mail apps put in the calendar."""
     if not EMAIL_READY:
         log_email(to, kind, subject, "not sent: email is not set up")
         return False, "not set up"
@@ -935,7 +937,6 @@ def welcome_email(name, email):
 
 
 def base_url(request=None):
-    """The address members open: FITPLAN_APP_URL, else the public share link, else the address in the browser."""
     if APP_URL:
         return APP_URL
     share = globals().get("demo") and getattr(globals()["demo"], "share_url", None)
@@ -954,7 +955,6 @@ def token_hash(token):
 
 
 def request_password_reset(email, request=None):
-    """Always returns the same message, so nobody can find out which emails have accounts."""
     email = (email or "").strip().lower()
     same = "If an account uses that email, a reset link is on its way. It works for 30 minutes."
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
@@ -990,9 +990,8 @@ def request_password_reset(email, request=None):
 
 
 def check_reset_token(token):
-    """Returns (user_id, message). user_id is None when the link can't be used."""
     token = (token or "").strip()
-    if "reset=" in token:                       # a whole link was pasted
+    if "reset=" in token:
         token = token.split("reset=", 1)[1].split("&")[0]
     if not token:
         return None, "That reset link is missing its code."
@@ -1008,7 +1007,6 @@ def check_reset_token(token):
 
 
 def reset_password(token, password, confirm):
-    """Set a new password with a valid link. Returns (ok, message)."""
     uid, err = check_reset_token(token)
     if not uid:
         return False, err
@@ -1021,7 +1019,7 @@ def reset_password(token, password, confirm):
     now = datetime.now().isoformat(timespec="seconds")
     with db() as conn:
         conn.execute("UPDATE users SET salt=?, pw_hash=?, email_verified=1, verified_at=COALESCE(verified_at, ?) "
-                     "WHERE user_id=?", (salt, pw_hash, now, uid))     # the reset link proves they own the inbox
+                     "WHERE user_id=?", (salt, pw_hash, now, uid))
         conn.execute("UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at IS NULL", (now, uid))
         user = conn.execute("SELECT name, email FROM users WHERE user_id=?", (uid,)).fetchone()
     send_in_background(user["email"], "password_changed", "Your FitPlan password was changed",
@@ -1033,7 +1031,6 @@ def reset_password(token, password, confirm):
     return True, "Your password is changed. Sign in with your new password."
 
 
-# ---------------- Email check: a 6-digit code ----------------
 with db() as conn:
     conn.execute("""CREATE TABLE IF NOT EXISTS email_codes (
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, code_hash TEXT NOT NULL,
@@ -1045,7 +1042,6 @@ def code_hash(uid, code):
 
 
 def needs_email_check(uid):
-    """True when email works on this FitPlan and the member hasn't confirmed their address yet."""
     if not EMAIL_READY or is_test_member(uid):
         return False
     with db() as conn:
@@ -1054,7 +1050,6 @@ def needs_email_check(uid):
 
 
 def send_email_code(uid):
-    """Email a new 6-digit code (older unused codes stop working). Returns (ok, message)."""
     user = get_user(uid)
     if not user:
         return False, "That account was not found."
@@ -1085,7 +1080,6 @@ def send_email_code(uid):
 
 
 def verify_email_code(uid, code):
-    """Check a code. Returns (ok, message). Wrong codes count as tries."""
     code = re.sub(r"\D", "", code or "")
     if len(code) != 6:
         return False, "Please enter the 6 digits from the email."
@@ -1118,14 +1112,6 @@ print("Email:", "test mode (emails saved as files)" if EMAIL_TEST_DIR else
 # ==========================================================================
 # Cell 8c - Google Calendar: each member connects their own Google Calendar
 # ==========================================================================
-# > NEW. "Connect Google Calendar" opens Google's sign-in. FitPlan asks only for the scope
-# > calendar.app.created: it can make its own "FitPlan workouts" calendar and change events in
-# > THAT calendar only, never the member's other calendars. Each saved plan becomes one event per
-# > workout day (at the member's usual workout time, with a reminder 30 minutes before). When a new
-# > plan is saved for the same week, the old events are replaced. Disconnect deletes the FitPlan
-# > calendar and revokes the access. A random "state" value protects the sign-in from forgery.
-# > The member's Google key (refresh token) stays in fitplan_users.db and is never shown.
-# > /google/sender (only with the FITPLAN_SETUP_KEY secret) makes the Gmail key for Cell 8b once.
 import urllib.parse
 from zoneinfo import ZoneInfo
 
@@ -1149,7 +1135,6 @@ with db() as conn:
 
 
 class FakeGoogle:
-    """A pretend Google for offline tests: same answers, nothing leaves the computer."""
     def __init__(self):
         self.reset()
 
@@ -1200,7 +1185,6 @@ def google_link(uid):
 
 
 def google_signin_url(uid, redirect_uri, kind="calendar"):
-    """Start Google's sign-in. The random state is saved and checked when Google sends the member back."""
     state = secrets.token_urlsafe(24)
     with db() as conn:
         conn.execute("DELETE FROM oauth_states WHERE created_at < ?",
@@ -1216,7 +1200,6 @@ def google_signin_url(uid, redirect_uri, kind="calendar"):
 
 
 def google_callback(code, state, error=""):
-    """Google sends the member back here. Returns (ok, message, kind, extra)."""
     with db() as conn:
         row = conn.execute("SELECT * FROM oauth_states WHERE state=?", (state or "",)).fetchone()
         if not row or row["used_at"]:
@@ -1248,7 +1231,6 @@ def google_callback(code, state, error=""):
 
 
 def fitplan_calendar(uid, access):
-    """The member's 'FitPlan workouts' calendar, made the first time."""
     link = google_link(uid)
     if link.get("calendar_id"):
         return link["calendar_id"]
@@ -1263,7 +1245,6 @@ def fitplan_calendar(uid, access):
 
 
 def plan_events(uid, plan):
-    """One Google Calendar event per workout day of a saved plan (days already past are skipped)."""
     prof = get_profile(uid) or {}
     tz, at = user_tz(uid), prof.get("workout_time") or DEFAULT_TIME
     minutes = int(prof.get("session_minutes") or 60)
@@ -1285,8 +1266,6 @@ def plan_events(uid, plan):
 
 
 def calendar_sync(uid):
-    """Put every saved plan for this week or later in Google Calendar. Newer plans replace older ones
-    for the same week. Returns (ok, message)."""
     link = google_link(uid)
     if not link:
         return False, "Google Calendar isn't connected."
@@ -1294,8 +1273,8 @@ def calendar_sync(uid):
         access = google_access_token(link["refresh_token"])
         cid = fitplan_calendar(uid, access)
         today = date.today().isoformat()
-        claimed, want = set(), {}                           # newest plan wins each date it covers
-        for p_ in list_plans(uid):                          # newest first
+        claimed, want = set(), {}
+        for p_ in list_plans(uid):
             if p_["week_end"] < today:
                 continue
             for i, ev in plan_events(uid, p_):
@@ -1307,12 +1286,12 @@ def calendar_sync(uid):
         with db() as conn:
             old = conn.execute("SELECT * FROM google_events WHERE user_id=?", (uid,)).fetchall()
         added = moved = removed = 0
-        for r in old:                                       # events of replaced days come out
+        for r in old:
             if (r["plan_id"], r["day_idx"]) not in want:
                 try:
                     google_call("DELETE", f"{CAL_API}/calendars/{urllib.parse.quote(cid)}/events/{r['event_id']}", token=access)
                 except RuntimeError:
-                    pass                                    # already deleted in Google
+                    pass
                 removed += 1
                 with db() as conn:
                     conn.execute("DELETE FROM google_events WHERE user_id=? AND plan_id=? AND day_idx=?",
@@ -1343,17 +1322,32 @@ def calendar_sync(uid):
         return False, "Google Calendar didn't answer. Try 'Sync now' in a minute, or disconnect and connect again."
 
 
-def calendar_sync_later(uid):
-    """After a plan is saved: update whichever calendar the member connected, in the background."""
+def calendar_sync_later(uid, run_id=None, wait=False):
+    jobs = []
     if google_link(uid):
-        threading.Thread(target=calendar_sync, args=(uid,), daemon=True).start()
+        jobs.append(("Google Calendar", calendar_sync))
     c = cal_connection(uid)
     if c and c["kind"] == "email":
-        threading.Thread(target=email_calendar_sync, args=(uid,), daemon=True).start()
+        jobs.append(("Email invites", email_calendar_sync))
+
+    def run(name, fn):
+        try:
+            res = fn(uid)
+            msg = res[1] if isinstance(res, tuple) else res
+            trace(uid, "Calendar", f"{name}: {msg}", "", run_id=run_id, kind="calendar")
+        except Exception as e:
+            trace(uid, "Calendar", f"{name} sync failed: {type(e).__name__}", "", run_id=run_id, kind="error")
+
+    threads = [threading.Thread(target=run, args=j, daemon=True) for j in jobs]
+    for t in threads:
+        t.start()
+    if wait:
+        for t in threads:
+            t.join(timeout=60)
+    return [j[0] for j in jobs]
 
 
 def calendar_disconnect(uid):
-    """Delete the FitPlan calendar from the member's Google account and revoke FitPlan's access."""
     link = google_link(uid)
     if not link:
         return True, "Google Calendar was not connected."
@@ -1371,13 +1365,6 @@ def calendar_disconnect(uid):
     return True, "Disconnected. The FitPlan workouts calendar was removed from your Google Calendar."
 
 
-# ---------------- Live date and time zone, and calendars without Google sign-in ----------------
-# > The member's device tells FitPlan its time zone at sign-in, so "today" and "tomorrow" are the member's
-# > own, not the server's (Render runs on UTC). Two calendar connections need no Google Cloud at all:
-# >   "Send to my email": each workout day is emailed as a calendar invite (Brevo). Gmail, Outlook and Apple
-# >     add it to the calendar. Every date keeps the same invite id, so a changed plan UPDATES the event
-# >     (sequence + 1) and a removed workout is CANCELLED.
-# >   "Calendar link": a private .ics address any calendar app can subscribe to (rest days included).
 with db() as conn:
     have = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
     for col, kind in [("tz", "TEXT"), ("cal_prompted", "INTEGER DEFAULT 0")]:
@@ -1402,7 +1389,6 @@ def user_tz(uid):
         return DEFAULT_TZ
 
 
-# Some browsers still report old zone names (Chrome in India says "Asia/Calcutta").
 OLD_TZ_NAMES = {"Asia/Calcutta": "Asia/Kolkata", "Asia/Katmandu": "Asia/Kathmandu", "Asia/Saigon": "Asia/Ho_Chi_Minh",
                 "Asia/Rangoon": "Asia/Yangon", "Europe/Kiev": "Europe/Kyiv", "America/Buenos_Aires": "America/Argentina/Buenos_Aires",
                 "US/Central": "America/Chicago", "US/Eastern": "America/New_York", "US/Pacific": "America/Los_Angeles",
@@ -1410,7 +1396,6 @@ OLD_TZ_NAMES = {"Asia/Calcutta": "Asia/Kolkata", "Asia/Katmandu": "Asia/Kathmand
 
 
 def set_user_tz(uid, tz):
-    """Saved at sign-in from the member's device (e.g. America/Chicago)."""
     tz = OLD_TZ_NAMES.get(tz or "", tz or "")
     try:
         ZoneInfo(tz)
@@ -1430,7 +1415,6 @@ def today_for(uid):
 
 
 def cal_connection(uid):
-    """The member's calendar connection: google / email / link, or None."""
     if google_link(uid):
         g = google_link(uid)
         return {"kind": "google", "connected_at": g["connected_at"], "last_sync": g.get("last_sync"), "email": None}
@@ -1440,9 +1424,8 @@ def cal_connection(uid):
 
 
 def day_map(uid):
-    """date -> (plan, day index), the newest saved plan wins each date."""
     out = {}
-    for p_ in list_plans(uid):                       # newest first
+    for p_ in list_plans(uid):
         for i, d in enumerate(p_["days"]):
             out.setdefault(d["date"], (p_, i))
     return out
@@ -1484,7 +1467,6 @@ def ics_calendar(events, method=None):
 
 
 def email_calendar_sync(uid):
-    """Send an invite for every new or changed workout day, and a cancel for removed ones. Returns a message."""
     c = cal_connection(uid)
     if not c or c["kind"] != "email":
         return "Email invites are not connected."
@@ -1529,7 +1511,6 @@ def email_calendar_sync(uid):
 
 
 def connect_calendar(uid, kind, email=None):
-    """Connect one calendar way (the member can only have one at a time). Returns (ok, message)."""
     if kind == "email":
         email = (email or "").strip().lower()
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
@@ -1558,7 +1539,7 @@ def disconnect_calendar(uid):
         with db() as conn:
             sent = [r["day"] for r in conn.execute("SELECT day FROM cal_email_events WHERE user_id=? AND day>=?",
                                                     (uid, today_for(uid).isoformat()))]
-        for day in sent:                                   # take the future workouts out of their calendar
+        for day in sent:
             ics = ics_calendar([ics_vevent(uid, day, None, 99, "CANCELLED", attendee=c["email"])], "CANCEL")
             send_in_background(c["email"], "calendar_cancel", f"FitPlan: workout removed · {wshort(date.fromisoformat(day))}",
                                "FitPlan was disconnected from your calendar.", email_page("Workout removed", ["FitPlan was disconnected."]),
@@ -1571,7 +1552,6 @@ def disconnect_calendar(uid):
 
 
 def feed_ics(token):
-    """The private calendar link: every planned day from two weeks ago onwards, rest days as all-day events."""
     with db() as conn:
         row = conn.execute("SELECT user_id FROM cal_conn WHERE kind='link' AND feed_token=?", (token or "",)).fetchone()
     if not row:
@@ -1584,8 +1564,6 @@ def feed_ics(token):
     return ics_calendar(evs, "PUBLISH")
 
 
-
-# ---------------- the web addresses Google sends people back to ----------------
 def done_page(title, text, ok=True, extra=""):
     col = "#16A34A" if ok else "#DC2626"
     return ("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
@@ -1599,7 +1577,6 @@ def done_page(title, text, ok=True, extra=""):
 
 
 def add_google_routes(server):
-    """Add /google/callback (and the setup and test pages) to the running web server."""
     from fastapi.responses import HTMLResponse, RedirectResponse
     from fastapi import Request
 
@@ -1642,7 +1619,7 @@ def add_google_routes(server):
         ([("/google/fake-consent", fake_consent)] if GOOGLE_FAKE else [])
     for path, fn in routes:
         server.add_api_route(path, fn, methods=["GET"])
-        server.router.routes.insert(0, server.router.routes.pop())     # before the app's own catch-all pages
+        server.router.routes.insert(0, server.router.routes.pop())
 
 
 import asyncio
@@ -1653,12 +1630,6 @@ print("Google Calendar:", "test mode (pretend Google)" if GOOGLE_FAKE else
 # ==========================================================================
 # Cell 9 - Memory that survives a restart: SQLite store + MemoryGateway with roles
 # ==========================================================================
-# > NEW. Long-term memory moves from RAM to fitplan_memory.db (LangGraph SqliteStore).
-# >   ("athletes", <member id>, "profile")  private memory, one namespace per member
-# >   ("shared", "library")                 community workouts, shared by everyone
-# >   ("audit", "log")                      every access decision (allowed or denied)
-# > Every read and write goes through the MemoryGateway. An "actor" is WHO is asking:
-# > the member, or one of the two agents acting FOR the signed-in member.
 mem_conn = sqlite3.connect(MEMORY_DB, check_same_thread=False, isolation_level=None)
 store = SqliteStore(mem_conn)
 store.setup()
@@ -1669,7 +1640,6 @@ HEALTH_PATTERN = re.compile(
     r"\b(injur\w*|pain\w*|hurt\w*|aches?|aching|sprain\w*|strain(ed)?|tendinitis|"
     r"surgery|medication\w*|diagnos\w*|asthma|diabet\w*|blood pressure|pregnan\w*|illness)\b", re.IGNORECASE)
 
-# Role-based access: what each kind of actor may do. "own" = only for the signed-in member.
 ROLE_RIGHTS = {
     "member":           {"read_private": "own", "write_private": "own", "read_library": True,
                          "propose_share": "own", "decide_share": "own", "update_record": "own"},
@@ -1686,12 +1656,10 @@ class AccessDenied(Exception):
 
 
 class MemoryGateway:
-    """The only code path that touches long-term memory. Checks the role first, logs every decision."""
 
     def __init__(self, store):
         self.store = store
 
-    # ---------- helpers ----------
     @staticmethod
     def ns(owner):
         return ("athletes", owner, "profile")
@@ -1702,6 +1670,10 @@ class MemoryGateway:
         entry = {"time": datetime.now().isoformat(timespec="seconds"), "role": actor[0], "acting_for": actor[1],
                  "action": action, "target": target, "allowed": allowed, "note": note}
         self.store.put(("audit", "log"), f"{time.time_ns()}", entry)
+        tracer = globals().get("trace")
+        if tracer and ACTIVE_RUN.get(actor[1]):
+            tracer(actor[1], "MemoryGateway", f"{action} {target}: {'allowed' if allowed else 'DENIED'}"
+                   + (f" ({note})" if note else ""), f"role {actor[0]}", kind="memory")
         print(f"  [gateway] {'ALLOW' if allowed else 'DENIED'} {action} {target} by {actor[0]} for {actor[1]}"
               + (f" - {note}" if note else ""))
 
@@ -1714,7 +1686,6 @@ class MemoryGateway:
             raise AccessDenied(f"{role} acting for {acting_for} may not {right} on {target}")
         return True
 
-    # ---------- private memory ----------
     def read_profile(self, actor, owner):
         self.check(actor, "read_private", owner, f"{owner}/profile")
         return {i.key: i.value for i in self.store.search(self.ns(owner), limit=50)}
@@ -1729,7 +1700,6 @@ class MemoryGateway:
                                              "source": source})
         return "corrected" if old else "created"
 
-    # ---------- a member's other private spaces: plans, check-ins, saved workouts ----------
     @staticmethod
     def space(owner, kind):
         return ("athletes", owner, kind)
@@ -1747,19 +1717,16 @@ class MemoryGateway:
         self.check(actor, "read_private", owner, f"{owner}/{kind}")
         return [i.value for i in self.store.search(self.space(owner, kind), limit=500)]
 
-    # ---------- shared library ----------
     def _all_records(self):
         return [i.value for i in self.store.search(self.LIB, limit=500)]
 
     def library_all(self, actor):
-        """Everything the actor may see: approved records for all, plus the actor's own pending/old ones."""
         self.check(actor, "read_library", None, "shared/library")
         return [r for r in self._all_records() if r["status"] == "approved" or r["author"] == actor[1]]
 
     def library_search(self, actor, equipment="any", max_minutes=None):
-        """What agents may use in a plan: approved AND current versions only."""
         self.check(actor, "read_library", None, "shared/library")
-        self.review_library()                     # flag out-of-date records before anyone uses them
+        self.review_library()
         allowed = _equipment_allowed(equipment) if equipment and equipment != "any" else None
         out = []
         for r in self._all_records():
@@ -1774,7 +1741,6 @@ class MemoryGateway:
         return out
 
     def library_propose(self, actor, author, rec):
-        """An agent (or the member) proposes a record. It is saved as PENDING, never published."""
         self.check(actor, "propose_share", author, "shared/library")
         rid = rec.get("record_id") or f"lib-{secrets.token_hex(2)}"
         now = datetime.now()
@@ -1798,8 +1764,6 @@ class MemoryGateway:
         return max(recs, key=lambda r: r["version"]) if recs else None
 
     def library_decide(self, actor, rid, approve, edits=None):
-        """Only the author decides whether a pending record is published. The author may edit the
-        title, exercises and add notes for other members before sharing."""
         rec = self._get(rid)
         if not rec:
             return "missing"
@@ -1820,7 +1784,6 @@ class MemoryGateway:
         return "rejected"
 
     def library_update(self, actor, rid, changes, note):
-        """Only the author corrects a record. A new version is written; the old one is marked superseded."""
         old = self._get(rid)
         self.check(actor, "update_record", old["author"] if old else None, f"{rid}")
         new = {**old, **changes, "version": old["version"] + 1, "status": "approved", "superseded_by": None,
@@ -1835,8 +1798,6 @@ class MemoryGateway:
         return new["version"]
 
     def review_library(self):
-        """Code check (no LLM): mark approved records outdated when they use an exercise that is no longer
-        in the library, clash with the author's current preferences, or are past their review date."""
         lib = set(pd.read_csv(LIB_PATH)["exercise"])
         flagged = []
         for r in self._all_records():
@@ -1866,9 +1827,72 @@ class MemoryGateway:
 
 gateway = MemoryGateway(store)
 
+ACTIVE_RUN = {}
+trace_conn = sqlite3.connect(MEMORY_DB, check_same_thread=False, isolation_level=None)
+trace_lock = threading.Lock()
+with trace_lock:
+    trace_conn.execute("""CREATE TABLE IF NOT EXISTS traces (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, user_id TEXT NOT NULL, time TEXT NOT NULL,
+        agent TEXT NOT NULL, action TEXT NOT NULL, evidence TEXT, kind TEXT)""")
+    trace_conn.execute("CREATE INDEX IF NOT EXISTS traces_run ON traces (user_id, run_id)")
+
+SECRET_PATTERNS = [
+    (re.compile(r"sk-[A-Za-z0-9_-]{8,}"), "[key removed]"),
+    (re.compile(r"(?i)\b(password|passwd|pw|token|secret|api[_ -]?key|refresh_token|access_token)\b\s*[:=]\s*\S+"), r"\1=[removed]"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]+"), "Bearer [removed]"),
+    (re.compile(r"(?i)(code\D{0,12})\b\d{6}\b"), r"\1[code removed]"),
+]
+
+
+def redact(text):
+    text = str(text or "")
+    for pat, sub in SECRET_PATTERNS:
+        text = pat.sub(sub, text)
+    return text[:500]
+
+
+def new_run_id():
+    return f"run-{secrets.token_hex(3)}"
+
+
+def trace(uid, agent, action, evidence="", run_id=None, kind="step"):
+    rid = run_id or ACTIVE_RUN.get(uid)
+    if not rid or not uid:
+        return
+    try:
+        when = now_for(uid).isoformat(timespec="seconds")
+    except Exception:
+        when = datetime.now().isoformat(timespec="seconds")
+    with trace_lock:
+        trace_conn.execute("INSERT INTO traces (run_id, user_id, time, agent, action, evidence, kind) VALUES (?,?,?,?,?,?,?)",
+                           (rid, uid, when, agent, redact(action), redact(evidence), kind))
+
+
+def read_traces(actor, owner, run_id=None):
+    gateway.check(actor, "read_private", owner, f"{owner}/traces")
+    q, args = "SELECT * FROM traces WHERE user_id=?", [owner]
+    if run_id:
+        q, args = q + " AND run_id=?", args + [run_id]
+    with trace_lock:
+        cur = trace_conn.execute(q + " ORDER BY id", args)
+        cols = [c[0] for c in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def run_list(actor, owner):
+    rows = read_traces(actor, owner)
+    runs = {}
+    for r in rows:
+        x = runs.setdefault(r["run_id"], {"run_id": r["run_id"], "time": r["time"], "request": "", "result": "", "steps": 0})
+        x["steps"] += 1
+        if r["kind"] == "request" and not x["request"]:
+            x["request"] = r["action"]
+        if r["kind"] in ("result", "error"):
+            x["result"] = r["action"]
+    return sorted(runs.values(), key=lambda x: x["time"], reverse=True)
+
 
 def check_memory_candidate(key, value):
-    """Policy check in code: is this safe and useful to keep long term?"""
     if key not in ALLOWED_KEYS:
         return False, f"'{key}' is not a profile field we keep"
     if not value or len(str(value).strip()) < 2:
@@ -1879,7 +1903,6 @@ def check_memory_candidate(key, value):
 
 
 def sync_profile(uid):
-    """Copy profile-form fields that memory does not have yet (chat corrections are never overwritten)."""
     me = ("member", uid)
     mems = gateway.read_profile(me, uid)
     prof = get_profile(uid) or {}
@@ -1889,7 +1912,6 @@ def sync_profile(uid):
 
 
 def member_details(uid):
-    """What the agents may see from the profile form: body details only with consent; never name or email."""
     prof = get_profile(uid)
     if not prof:
         return {}
@@ -1898,20 +1920,86 @@ def member_details(uid):
     return {"age": calc_age(prof["dob"]), "sex": prof["sex"], "height_cm": prof["height_cm"], "weight_kg": prof["weight_kg"]}
 
 
+LEVEL_RANK = {"beginner": 0, "intermediate": 1, "advanced": 2}
+
+
+def workout_level(rec):
+    lib = pd.read_csv(LIB_PATH).set_index("exercise")["level"].to_dict()
+    names = [e.split(" x")[0].strip().lower() for e in rec.get("exercises", [])]
+    ranks = [LEVEL_RANK.get(str(lib.get(n, "beginner")).lower(), 0) for n in names]
+    ranks.append(LEVEL_RANK.get(str(rec.get("level", "beginner")).lower(), 0))
+    return [k for k, v in LEVEL_RANK.items() if v == max(ranks)][0]
+
+
+def workout_fit(uid, rec, recovery=None):
+    prof = get_profile(uid) or {}
+    level = str(prof.get("experience_level") or "beginner").lower()
+    w_level = workout_level(rec)
+    mins = re.findall(r"\d+", str(prof.get("session_minutes") or ""))
+    limit = int(mins[0]) if mins else None
+    allowed = _equipment_allowed(prof.get("equipment") or "full gym")
+    prefs = str(prof.get("exercise_preferences") or "").lower()
+    rec_ex = [e.split(" x")[0].strip().lower() for e in rec.get("exercises", [])]
+    why_not = []
+    if LEVEL_RANK.get(w_level, 0) > LEVEL_RANK.get(level, 0):
+        why_not.append(f"{w_level} level (you are {level})")
+    if rec.get("equipment") and rec["equipment"] not in allowed:
+        why_not.append(f"needs {rec['equipment']} equipment")
+    if limit and int(rec.get("minutes") or 0) > limit:
+        why_not.append(f"{rec['minutes']} min (your limit is {limit})")
+    clash = [e for e in rec_ex if f"no {e}" in prefs]
+    if clash:
+        why_not.append(f"you asked for no {clash[0]}")
+    rec_ = recovery or {}
+    zone, sore = rec_.get("zone"), rec_.get("soreness_1_5")
+    if zone == "red":
+        why_not.append(f"rest score {rec_.get('readiness')} (red) today")
+    elif LEVEL_RANK.get(w_level, 0) >= 1 and (zone == "yellow" or (sore is not None and sore >= 4)):
+        why_not.append(f"too hard for today's recovery (rest score {rec_.get('readiness')}, soreness {sore}/5)")
+    if why_not:
+        return False, ", ".join(why_not)
+    parts = [f"fits your level ({level})", f"{rec.get('minutes')} min", "your equipment"]
+    if rec_.get("readiness") is not None:
+        parts.append(f"rest score {rec_['readiness']}")
+    return True, ", ".join(parts)
+
+
+def library_check(uid, recovery=None, actor=None):
+    actor = actor or ("planner", uid)
+    with contextlib.redirect_stdout(io.StringIO()):
+        recs = gateway.library_search(actor, "any", None)
+    out = []
+    for r in recs:
+        if r["author"] == uid:
+            continue
+        ok, why = workout_fit(uid, r, recovery)
+        out.append({"record_id": r["record_id"], "version": r["version"], "title": r["title"],
+                    "shared_by": member_name(r["author"]), "fits": ok, "why": why, "used_on": ""})
+    return out
+
+
 @tool
 def search_library(equipment: str = "full gym", max_minutes: int = 0) -> list:
-    """Community workouts other members chose to share (approved, current versions only).
+    """Community workouts other members chose to share (approved, current versions only) that fit this member's level, time and recovery today.
 
     equipment: what the member has, e.g. 'full gym', 'dumbbells', 'bodyweight'.
     max_minutes: longest workout that fits (0 = any length).
     """
     actor = CURRENT_ACTOR.get("planner") or ("planner", "unknown")
     recs = gateway.library_search(actor, equipment, max_minutes or None)
-    return [{k: r[k] for k in ["record_id", "version", "title", "minutes", "equipment", "level", "exercises"]} | {"shared_by": r["author"]}
-            for r in recs]
+    member = actor[1]
+    with contextlib.redirect_stdout(io.StringIO()):
+        recovery = get_recovery_status.invoke({"athlete_id": member}) if member != "unknown" else {}
+    out = []
+    for r in recs:
+        ok, why = workout_fit(member, r, recovery) if member != "unknown" else (True, "")
+        if ok:
+            out.append({k: r[k] for k in ["record_id", "version", "title", "minutes", "equipment", "level", "exercises"]}
+                       | {"shared_by": r["author"], "why_it_fits": why})
+    return out
 
 
-CURRENT_ACTOR = {}      # set by the planner node: the tool runs FOR the signed-in member
+CURRENT_ACTOR = {}
 
 print("Memory store:", MEMORY_DB)
 try:
@@ -1923,7 +2011,6 @@ except AccessDenied as e:
 # ==========================================================================
 # Cell 10 - Workflow state
 # ==========================================================================
-# > One conversation's state, saved per thread_id by the SQLite checkpointer.
 class PlanState(TypedDict, total=False):
     session_user: str
     athlete_id: str
@@ -1935,8 +2022,8 @@ class PlanState(TypedDict, total=False):
     history: dict
     recovery: dict
     route: str
-    progress_report: dict          # NEW: the Progress Checker's hand-off to the Plan Coach
-    share_rid: str                 # NEW: a community workout the Progress Checker proposed
+    progress_report: dict
+    share_rid: str
     messages: Annotated[list, add_messages]
     plan: str
     plan_issues: list
@@ -1947,28 +2034,26 @@ class PlanState(TypedDict, total=False):
     status: str
     share_status: str
     reply: str
-    work_order: list               # NEW: the Coordinator's remaining steps (which agent works next)
-    coordinator_log: list          # NEW: every assignment and report-back the Coordinator made
-    last_step: str                 # NEW: which agent just reported back to the Coordinator
-    next_step: str                 # NEW: where the Coordinator sends the work next
-    plan_start: str                # NEW: first day of the plan (ISO date), from the message (or given by the app)
-    plan_end: str                  # NEW: last day of the plan (ISO date)
-    plan_dates_note: dict          # NEW: why the dates could not be used (past, too long...) and the question to ask
-    plan_offer: dict               # NEW: dates the Coordinator offers ("Did you mean...?"), used when the member says yes
-    date_answer: str               # NEW: the member's reply to the date question
-    today: str                     # NEW: today's date in the member's own time zone (from their device)
+    work_order: list
+    coordinator_log: list
+    last_step: str
+    next_step: str
+    plan_start: str
+    plan_end: str
+    plan_dates_note: dict
+    plan_offer: dict
+    date_answer: str
+    today: str
+    run_id: str
+    replan_request: bool
+    replan: dict
+    replan_changes: list
+    library_check: list
 
 
 # ==========================================================================
 # Cell 10b - Plan dates: which days the plan covers
 # ==========================================================================
-# > NEW. The member says the dates in the message ("plan from tomorrow for one week", "from next Monday",
-# > "2 Dec to 15 Dec", "one month from 1 December", "the next 10 days"). CODE reads them first, so the
-# > common phrasings work the same every time; wording the code does not know is read by the LLM and then
-# > checked by the same code rules. Rules: a start date
-# > alone gives 7 days; a length alone starts tomorrow; an end date alone starts tomorrow; "next week" is
-# > next Monday to Sunday. A plan is 1 to 31 days, cannot start in the past or more than 60 days ahead.
-# > When a plan is wanted but no dates are given, the Coordinator ASKS the member instead of guessing.
 MONTHS = {m: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
 WEEKDAYS = [d.lower() for d in DAYS]
 NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
@@ -2002,13 +2087,11 @@ def add_months(d, n=1):
 
 
 def _future_year(month, day, today):
-    """'2 Dec' means the next 2 December from today (this year, or next year if it has passed)."""
     d = date(today.year, month, day)
     return d if d >= today - timedelta(days=MAX_DAYS_AHEAD) else date(today.year + 1, month, day)
 
 
 def find_dates(text, today):
-    """Every date mentioned, in the order written: [(position, date, explicit_year)]."""
     found, taken = [], []
     for kind, pat in DATE_PATTERNS:
         for m in pat.finditer(text):
@@ -2023,24 +2106,22 @@ def find_dates(text, today):
                 elif kind == "md":
                     d = date(int(m.group(3)), MONTHS[m.group(1)[:3]], int(m.group(2))) if m.group(3) else \
                         _future_year(MONTHS[m.group(1)[:3]], int(m.group(2)), today)
-                elif kind == "slash":                       # US style: month/day
+                elif kind == "slash":
                     y = m.group(3)
                     d = date((2000 + int(y)) if y and len(y) == 2 else int(y), int(m.group(1)), int(m.group(2))) if y else \
                         _future_year(int(m.group(1)), int(m.group(2)), today)
                 elif kind == "rel":
                     d = today + timedelta(days={"today": 0, "tomorrow": 1, "day after tomorrow": 2}[m.group(1)])
                 else:
-                    # a weekday counts as a date only in date words ("from Monday", "next Friday"), so
-                    # "I train Monday, Tuesday and Saturday" is read as training days, not as dates
                     if not m.group(1) and not re.search(r"\b(from|starting|start|starts|beginning|begin|on|until|till|"
                                                         r"til|to|through|thru|by|ending|after)\s+$", text[:m.start()]):
                         continue
                     wd = [w[:3] for w in WEEKDAYS].index(m.group(2))
-                    if m.group(1) == "next":                 # "next Friday" = the Friday of next week
+                    if m.group(1) == "next":
                         d = today + timedelta(days=7 - today.weekday() + wd)
-                    elif m.group(1) == "this":               # "this Friday" = this week's Friday (can be today)
+                    elif m.group(1) == "this":
                         d = today + timedelta(days=(wd - today.weekday()) % 7)
-                    else:                                    # a bare "Monday" = the next Monday after today
+                    else:
                         d = today + timedelta(days=((wd - today.weekday()) % 7) or 7)
             except (ValueError, KeyError):
                 continue
@@ -2050,7 +2131,6 @@ def find_dates(text, today):
 
 
 def find_length(text):
-    """'for 2 weeks', 'one month', 'next 10 days', '3-day' -> number of days (a month is a calendar month)."""
     m = re.search(r"\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fourteen|twenty|thirty)"
                   r"[\s-]*(day|days|week|weeks|month|months)\b(?!\s*(?:a|per|each|every)\s+(?:week|month))", text)
     if not m:
@@ -2071,9 +2151,6 @@ def wshort(d):
 
 
 def parse_plan_dates(text, today=None):
-    """The dates a plan should cover. Returns None (no dates given), a problem
-    {"error": <the coach's question>, "kind": past|too_long|reversed|day_only|too_far, "offer": {...} or None},
-    or {"start", "end", "days", "label"} with ISO dates."""
     today = today or date.today()
     t = " " + (text or "").lower().replace("’", "'") + " "
     dates = find_dates(t, today)
@@ -2100,7 +2177,7 @@ def parse_plan_dates(text, today=None):
         start, end = (today, today) if today.weekday() == 6 else (max(sat, today), sat + timedelta(days=1))
     if start is None:
         m = re.search(r"\b(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b", t)
-        if m and 1 <= int(m.group(1)) <= 31:                       # "from the 7th": which month? ask
+        if m and 1 <= int(m.group(1)) <= 31:
             n, d = int(m.group(1)), None
             for k in range(0, 3):
                 try:
@@ -2154,7 +2231,6 @@ def is_yes(text):
 
 
 def ask_dates_text(note, answer="", today=None):
-    """What the Coordinator says when it still needs dates (it keeps asking until they are clear)."""
     today = today or date.today()
     if note and note.get("error"):
         return note["error"]
@@ -2190,7 +2266,6 @@ ASK_DATES = ("Sure! Which dates should the plan cover? Tell me a start date and 
 
 
 def follow_up_request(previous, answer):
-    """The member answers the date question: the answer is read together with the earlier request."""
     return f"{previous.rstrip()} {answer.strip()}"
 _demo_today = date(2026, 11, 30)
 print("Plan dates ready. Examples (today = Mon 30 Nov 2026):")
@@ -2206,7 +2281,7 @@ def load_memory(state: PlanState) -> PlanState:
     me = ("member", state["session_user"])
     if state["session_user"] == uid:
         sync_profile(uid)
-    mems = gateway.read_profile(me, uid)
+    mems = {} if SIMULATE.get("no_memory") else gateway.read_profile(me, uid)
     print(f"  [load_memory] {len(mems)} private records for {uid}")
     return {"memories": mems, "member": member_details(uid), "plan": "", "status": "", "reply": "",
             "plan_issues": [], "plan_fixes": 0, "progress_report": {}, "share_rid": "", "share_status": "",
@@ -2264,20 +2339,25 @@ def state_today(state):
 def understand_request(state: PlanState) -> PlanState:
     profile = {k: v["value"] for k, v in state.get("memories", {}).items()}
     today = state_today(state)
-    u = parse_json(llm.invoke(UNDERSTAND_PROMPT.format(profile=json.dumps(profile), request=state["request"],
-                                                       today=f"{today:%A %d %B %Y}")).content)
+    if state.get("replan_request"):
+        print("  [understand_request] replan request after a new check-in")
+        return {"understanding": {"wants_plan": True, "pain_or_injury": False, "asks_question": False, "topic": "training",
+                                  "this_week_notes": "", "profile_updates": []},
+                "plan_dates_note": {}, "plan_offer": {}}
+    u = parse_json(llm_call(llm, UNDERSTAND_PROMPT.format(profile=json.dumps(profile), request=state["request"],
+                                                       today=f"{today:%A %d %B %Y}"), "understand_request").content)
     llm_dates = (str(u.get("plan_start") or ""), str(u.get("plan_end") or ""))
     u = {"wants_plan": bool(u.get("wants_plan", True)), "pain_or_injury": bool(u.get("pain_or_injury", False)),
          "asks_question": bool(u.get("asks_question", False)), "topic": str(u.get("topic") or "training"),
          "this_week_notes": str(u.get("this_week_notes", "") or ""), "profile_updates": u.get("profile_updates", []) or []}
     print(f"  [understand_request] wants_plan={u['wants_plan']} question={u['asks_question']} topic={u['topic']} "
           f"pain={u['pain_or_injury']} updates={len(u['profile_updates'])}")
-    if state.get("plan_start") and state.get("plan_end"):          # dates given directly by the app
+    if state.get("plan_start") and state.get("plan_end"):
         got = parse_plan_dates(f"from {state['plan_start']} to {state['plan_end']}", today)
-    else:                                                          # read from the message: code first
+    else:
         got = parse_plan_dates(state["request"], today)
         if got is None and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", x) for x in llm_dates):
-            got = parse_plan_dates(f"from {llm_dates[0]} to {llm_dates[1]}", today)  # wording the code did not know
+            got = parse_plan_dates(f"from {llm_dates[0]} to {llm_dates[1]}", today)
             if got and "error" not in got:
                 print("  [plan_dates] dates read by the LLM and checked by the same code rules")
     if got and "error" not in got:
@@ -2300,15 +2380,12 @@ def update_memory(state: PlanState) -> PlanState:
         print(f"  [update_memory] {k} = '{v}' -> {res}")
     if state["understanding"]["pain_or_injury"]:
         print("  [update_memory] health detail mentioned -> not stored (policy)")
-    return {"memory_log": log, "memories": gateway.read_profile(me, uid)}
+    return {"memory_log": log, "memories": {} if SIMULATE.get("no_memory") else gateway.read_profile(me, uid)}
 
 
 # ==========================================================================
 # Cell 12 - Route 1: what kind of request is this?
 # ==========================================================================
-# > pain or a medical condition -> safety reply | a question (meal plan, sleep, recovery...) -> coach
-# > answer | no plan wanted -> acknowledge | no history -> starter week | otherwise -> the Progress
-# > Checker. Decided BEFORE any data is read.
 def route_request(state: PlanState) -> Literal["safety_response", "coach_answer", "acknowledge", "starter_setup",
                                                "progress_analyst"]:
     u = state["understanding"]
@@ -2359,20 +2436,21 @@ Rules:
   that a doctor or registered dietitian should guide this, and keep any tips general.
 - If the question is not about fitness, food, sleep or health habits, reply in one sentence that you are a
   fitness coach and suggest what you can help with.
+- Answer ONLY the question. Never write a training plan, a weekly schedule or a workout table, even if the
+  message also asks for one: the Plan Coach writes the plan separately.
 - End with one short line offering a related next step in FitPlan (for example, planning next week).
 
 Question: {question}"""
 
 
 def coach_answer(state: PlanState) -> PlanState:
-    """Questions that are not plan requests: meal plans, protein, sleep, recovery, general fitness."""
     uid = state["athlete_id"]
     profile = {k: v["value"] for k, v in state.get("memories", {}).items()}
     with contextlib.redirect_stdout(io.StringIO()):
         h = get_training_history.invoke({"athlete_id": uid})
     training = {k: h.get(k) for k in ["sessions_planned", "sessions_completed", "volume_last_week_kg"]} if h.get("has_history") else "none logged"
-    text = llm.invoke(COACH_PROMPT.format(profile=json.dumps(profile), member=json.dumps(state.get("member") or {}),
-                                          training=json.dumps(training), question=state["request"])).content
+    text = llm_call(llm, COACH_PROMPT.format(profile=json.dumps(profile), member=json.dumps(state.get("member") or {}),
+                                          training=json.dumps(training), question=state["request"]), "coach_answer").content
     print(f"  [coach_answer] topic={state['understanding'].get('topic')} -> answered ({len(text.split())} words), nothing stored")
     return {"status": "answered", "route": "coach_answer", "reply": text.strip(), "last_step": "coach_answer"}
 
@@ -2391,10 +2469,6 @@ def starter_setup(state: PlanState) -> PlanState:
 # ==========================================================================
 # Cell 13 - AGENT 1: the Progress Checker (progress_analyst)
 # ==========================================================================
-# > Its job: understand how training went. It reads three tools, then the LLM writes a
-# > structured ProgressReport. That report is the HAND-OFF to the Plan Coach.
-# > It may also propose ONE of the member's steady sessions for the community library;
-# > the proposal is saved as pending and the member decides later (approve_share).
 ANALYST_PROMPT = """You are the Progress Checker in a two-agent gym coaching team.
 Your job is ONLY to analyse how the member's training went. You do not write plans.
 
@@ -2411,6 +2485,8 @@ Rules:
 - 4 to 6 findings. Cover attendance, workload, readiness, and every lift whose target is
   "hold" or "deload", plus the lifts ready to go up. Use only numbers present in the data.
 - Readiness yellow -> action: lighter first day, no max attempts. Red -> recovery first day.
+- If readiness.trust is not "trusted" (out of date, conflicting or missing), say so in the readiness finding,
+  quote readiness.data_note, and choose the safer action.
 - A missed session -> action: do not add it on top of next week.
 - share_suggestion: if sharing_allowed is true and steady_session is not null, return
   {{"title": "a clear name", "why": "one sentence"}}; otherwise null.
@@ -2418,7 +2494,6 @@ Rules:
 
 
 def steady_session(uid):
-    """A session the member completed every week (code finds it; the agent decides whether to suggest it)."""
     log = pd.read_csv(LOG_PATH)
     df = log[log["athlete_id"] == uid]
     if df.empty:
@@ -2456,12 +2531,12 @@ def progress_analyst(state: PlanState) -> PlanState:
     data = {"profile": {k: v["value"] for k, v in state.get("memories", {}).items()},
             "last_week": {k: history.get(k) for k in ["sessions_planned", "sessions_completed", "missed_sessions",
                                                       "volume_last_week_kg", "volume_change_pct"]},
-            "readiness": {k: recovery.get(k) for k in ["readiness", "zone", "guidance"]},
+            "readiness": {k: recovery.get(k) for k in ["readiness", "zone", "guidance", "trust", "data_note", "date"]},
             "targets": targets, "sharing_allowed": bool(prof.get("share_suggestions")),
             "steady_session": steady}
-    rep = parse_json(llm.invoke(ANALYST_PROMPT.format(data=json.dumps(data))).content)
+    rep = parse_json(llm_call(llm, ANALYST_PROMPT.format(data=json.dumps(data)), "progress_analyst").content)
     findings = [f for f in rep.get("findings", []) if isinstance(f, dict) and f.get("finding")]
-    if not findings:          # invalid model output -> safe report built in code, noted in the trace
+    if not findings:
         print("  [progress_analyst] model output not usable -> code-built report")
         findings = [{"id": f"R{i + 1}", "topic": t["exercise"], "finding": t["reason"], "action": f"use {t['next_kg']} kg"}
                     for i, t in enumerate(targets[:5])]
@@ -2469,6 +2544,10 @@ def progress_analyst(state: PlanState) -> PlanState:
               "adherence": f"{history['sessions_completed']}/{history['sessions_planned']}",
               "volume_change_pct": history.get("volume_change_pct"), "readiness": recovery.get("readiness"),
               "zone": recovery.get("zone"), "findings": findings[:6], "version": 1,
+              "evidence": {"checkin_date": recovery.get("date"), "trust": recovery.get("trust"),
+                           "data_note": recovery.get("data_note"), "readiness": recovery.get("readiness"),
+                           "soreness": recovery.get("soreness_1_5"), "sleep": recovery.get("sleep_hours"),
+                           "tools": ["get_training_history", "get_recovery_status", "get_progression_targets"]},
               "written_by": "progress_analyst", "written_at": datetime.now().isoformat(timespec="seconds")}
     share_rid = ""
     sug = rep.get("share_suggestion")
@@ -2485,9 +2564,6 @@ def progress_analyst(state: PlanState) -> PlanState:
 # ==========================================================================
 # Cell 14 - AGENT 2: the Plan Coach (planner) + code plan check
 # ==========================================================================
-# > Its job: turn the ProgressReport into next week's plan. It must use every finding,
-# > calls its own tools (progression targets, exercise search, community library),
-# > and the plan check in code makes sure it followed the tools and the profile.
 PLANNER_SYSTEM = """You are the Plan Coach in a two-agent gym coaching team.
 The Progress Checker has already analysed the member's training and handed you a ProgressReport.
 Write the training plan for exactly the dates listed in the brief (one table row per date, in order).
@@ -2525,6 +2601,10 @@ def parse_days(text):
         a, b = [d[:3] for d in DAY_NAMES].index(hit.group(1)), [d[:3] for d in DAY_NAMES].index(hit.group(2))
         found = DAY_NAMES[a:b + 1]
     return set(found)
+
+
+def unbold(t):
+    return re.sub(r"\*\*|__", "", str(t or ""))
 
 
 def plan_rows(plan_md):
@@ -2572,7 +2652,6 @@ def quiet_targets(uid):
 
 
 def saved_for_planner(state):
-    """The member's own saved copies of community workouts (the planner reads them FOR the member)."""
     try:
         recs = gateway.private_list(("planner", state["session_user"]), state["athlete_id"], "saved_workouts")
     except AccessDenied:
@@ -2584,16 +2663,25 @@ def saved_for_planner(state):
 def planner(state: PlanState) -> PlanState:
     CURRENT_ACTOR["planner"] = ("planner", state["session_user"])
     msgs, new = state.get("messages", []), []
+    rp = state.get("replan") or {}
+    extra = {}
     if not msgs:
         profile = {k: v["value"] for k, v in state.get("memories", {}).items()}
+        extra["library_check"] = library_check(state["athlete_id"], state.get("recovery") or {})
+        plan_dates = ([date.fromisoformat(x) for x in rp["dates"]] if rp.get("dates")
+                      else plan_dates_list(state['plan_start'], state['plan_end']))
+        replan_note = (f"REPLAN after a new check-in ({rp['reason']}). The member already approved a plan; rewrite ONLY "
+                       f"these dates with a lighter session that suits today's recovery. Other days stay as they are.\n"
+                       if rp.get("dates") else "")
         brief = (f"Member id: {state['athlete_id']}\n"
                  f"Long-term profile (memory): {json.dumps(profile)}\n"
                  f"Member details (shared with consent): {json.dumps(state.get('member') or {})}\n"
                  f"ProgressReport from the Progress Checker: {json.dumps(state.get('progress_report') or {})}\n"
                  f"Community workouts the member saved to their profile: {json.dumps(saved_for_planner(state))}\n"
                  f"Today (member's time): {state_today(state):%A %d %B %Y}\n"
-                 f"Plan these dates ({len(plan_dates_list(state['plan_start'], state['plan_end']))} days): "
-                 f"{', '.join(f'{d:%a} {d.day} {d:%b}' for d in plan_dates_list(state['plan_start'], state['plan_end']))}\n"
+                 f"{replan_note}"
+                 f"Plan these dates ({len(plan_dates)} days): "
+                 f"{', '.join(f'{d:%a} {d.day} {d:%b}' for d in plan_dates)}\n"
                  f"Notes for this plan only: {state['understanding']['this_week_notes'] or 'none'}\n"
                  f"Member's message: {state['request']}")
         new = [SystemMessage(PLANNER_SYSTEM), HumanMessage(brief)]
@@ -2601,27 +2689,32 @@ def planner(state: PlanState) -> PlanState:
         print("  [planner] received ProgressReport with "
               f"{len((state.get('progress_report') or {}).get('findings', []))} findings")
     rounds = sum(1 for m in msgs if isinstance(m, AIMessage) and m.tool_calls)
-    reply = (planner_llm if rounds < MAX_TOOL_ROUNDS else llm).invoke(msgs)
+    reply = llm_call(planner_llm if rounds < MAX_TOOL_ROUNDS else llm, msgs, "planner")
     if reply.tool_calls:
         print(f"  [planner] calls tool(s): {[c['name'] for c in reply.tool_calls]}")
-        return {"messages": new + [reply]}
+        return {"messages": new + [reply], **extra}
     print("  [planner] plan drafted")
+    plan_md = reply.content
+    if rp.get("dates"):
+        old = gateway.private_get(("planner", state["session_user"]), state["athlete_id"], "plans", rp["plan_id"])
+        plan_md, changes = merge_replan(old["plan_md"], reply.content, rp["dates"])
+        extra["replan_changes"] = changes
+        print(f"  [planner] replanned {len(changes)} day(s); the other days are unchanged")
     profile = {k: v["value"] for k, v in state.get("memories", {}).items()}
-    issues = check_plan(reply.content, quiet_targets(state["athlete_id"]), profile)
+    issues = check_plan(plan_md, quiet_targets(state["athlete_id"]), profile)
     fixes = state.get("plan_fixes", 0)
     if not issues:
         print("  [plan_check] passed: loads, training days and session length")
-        return {"messages": new + [reply], "plan": reply.content, "plan_issues": [], "last_step": "planner"}
+        return {"messages": new + [reply], "plan": plan_md, "plan_issues": [], "last_step": "planner", **extra}
     for i in issues:
         print(f"  [plan_check] {i}")
-    if fixes < MAX_PLAN_FIXES:
+    if fixes < MAX_PLAN_FIXES and not rp.get("dates"):
         fix = HumanMessage("Your plan breaks these rules:\n- " + "\n- ".join(issues) + "\nFix only these and return the full plan.")
-        return {"messages": new + [reply, fix], "plan": reply.content, "plan_issues": issues, "plan_fixes": fixes + 1}
-    return {"messages": new + [reply], "plan": reply.content, "plan_issues": issues, "last_step": "planner"}
+        return {"messages": new + [reply, fix], "plan": plan_md, "plan_issues": issues, "plan_fixes": fixes + 1, **extra}
+    return {"messages": new + [reply], "plan": plan_md, "plan_issues": issues, "last_step": "planner", **extra}
 
 
 def route_after_planner(state: PlanState) -> Literal["tools", "planner", "coordinator"]:
-    """ROUTE 2: call tools, fix a failed plan check, or report the finished plan back to the Coordinator."""
     last = state["messages"][-1]
     if getattr(last, "tool_calls", None):
         return "tools"
@@ -2633,14 +2726,18 @@ def route_after_planner(state: PlanState) -> Literal["tools", "planner", "coordi
 # ==========================================================================
 # Cell 15 - Human approval, revise, save, and the share approval
 # ==========================================================================
-CALENDAR = {}            # SIMULATION of the member's calendar
+CALENDAR = {}
 MAX_REVISIONS = 2
 
 
 def human_approval(state: PlanState) -> PlanState:
+    rp = state.get("replan") or {}
+    c = cal_connection(state["athlete_id"])
     ans = interrupt({"kind": "plan", "question": "Save this plan to your calendar?", "athlete_id": state["athlete_id"],
                      "plan": state["plan"], "plan_check": state.get("plan_issues") or "passed",
-                     "report": state.get("progress_report") or {},
+                     "report": state.get("progress_report") or {}, "library_check": state.get("library_check") or [],
+                     "replan": ({**rp, "changes": state.get("replan_changes") or [], "new_version": rp.get("version", 1) + 1,
+                                 "calendar": c["kind"] if c else ""} if rp.get("dates") else {}),
                      "dates": range_label(state["plan_start"], state["plan_end"]) if state.get("plan_start") else ""})
     approved, feedback = bool(ans.get("approved")), str(ans.get("feedback", "") or "")
     print(f"  [human_approval] approved={approved}" + (f" feedback='{feedback}'" if feedback else ""))
@@ -2648,7 +2745,6 @@ def human_approval(state: PlanState) -> PlanState:
 
 
 def route_after_approval(state: PlanState) -> Literal["save_plan", "revise", "not_saved"]:
-    """ROUTE 3: the member's decision."""
     if state["approved"]:
         return "save_plan"
     if state.get("feedback") and state.get("revisions", 0) < MAX_REVISIONS:
@@ -2664,15 +2760,46 @@ def revise(state: PlanState) -> PlanState:
                                       "Revise it, keep the same format and still act on the ProgressReport.")]}
 
 
+SYNC_WAIT = {"on": False}
+
+
+def mark_library_use(checks, rec):
+    out = []
+    for c in checks or []:
+        c = dict(c)
+        hit = next((d for d in rec["days"] if c["fits"] and c["title"].lower() in f"{d['session']} {d['report']}".lower()
+                    + " ".join(it["label"] for it in d["items"]).lower()), None)
+        c["used_on"] = hit["date"] if hit else ""
+        out.append(c)
+    return out
+
+
 def save_plan(state: PlanState) -> PlanState:
-    CALENDAR[state["athlete_id"]] = {"saved_at": datetime.now().isoformat(timespec="seconds"), "plan": state["plan"]}
-    store.put(("calendar", state["athlete_id"]), "next_week", CALENDAR[state["athlete_id"]])
-    rec = make_plan_record(state["plan"], state.get("plan_start"), state.get("plan_end"))   # the dated days to check off
-    gateway.private_put(("member", state["session_user"]), state["athlete_id"], "plans", rec["plan_id"], rec)
-    print(f"  [save_plan] plan {rec['plan_id']} for {range_label(rec['week_start'], rec['week_end'])} saved to My calendar")
-    if cal_connection(state["athlete_id"]):
-        print(f"  [save_plan] a calendar is connected: adding the workouts there in the background")
-        calendar_sync_later(state["athlete_id"])
+    uid, me = state["athlete_id"], ("member", state["session_user"])
+    CALENDAR[uid] = {"saved_at": datetime.now().isoformat(timespec="seconds"), "plan": state["plan"]}
+    store.put(("calendar", uid), "next_week", CALENDAR[uid])
+    rec = make_plan_record(state["plan"], state.get("plan_start"), state.get("plan_end"))
+    rep_ = state.get("progress_report") or {}
+    rec.update(version=1, base_id=rec["plan_id"], status="active", run_id=state.get("run_id", ""),
+               evidence={**(rep_.get("evidence") or {}), "findings": [f.get("id") for f in rep_.get("findings", [])]},
+               library_check=mark_library_use(state.get("library_check"), rec))
+    rp = state.get("replan") or {}
+    if rp.get("dates"):
+        old = gateway.private_get(me, uid, "plans", rp["plan_id"])
+        by_date = {d["date"]: d for d in old["days"]}
+        for d in rec["days"]:
+            if by_date.get(d["date"], {}).get("checkin"):
+                d["checkin"] = by_date[d["date"]]["checkin"]
+        base, version = old.get("base_id") or old["plan_id"], old.get("version", 1) + 1
+        rec.update(plan_id=f"{base}-v{version}", version=version, base_id=base, replaces=old["plan_id"],
+                   replan_reason=rp.get("reason"), changed_days=rp["dates"], replan_checkin=rp.get("checkin_date"))
+        old.update(status="replaced", replaced_by=rec["plan_id"])
+        gateway.private_put(me, uid, "plans", old["plan_id"], old)
+    gateway.private_put(me, uid, "plans", rec["plan_id"], rec)
+    print(f"  [save_plan] plan {rec['plan_id']} v{rec['version']} for {range_label(rec['week_start'], rec['week_end'])} saved to My calendar")
+    if cal_connection(uid):
+        print(f"  [save_plan] a calendar is connected: updating it")
+        calendar_sync_later(uid, state.get("run_id"), wait=SYNC_WAIT["on"])
     return {"status": "saved"}
 
 
@@ -2686,7 +2813,6 @@ def route_after_plan(state: PlanState) -> Literal["approve_share", "finalize"]:
 
 
 def approve_share(state: PlanState) -> PlanState:
-    """SECOND human approval: nothing reaches the community library without the author's yes."""
     rec = gateway._get(state["share_rid"])
     ans = interrupt({"kind": "share", "question": "Share this workout with the community?", "record": rec,
                      "shared_fields": ["title", "minutes", "equipment", "exercises (sets x reps, no weights)"],
@@ -2701,26 +2827,137 @@ def finalize(state: PlanState) -> PlanState:
     return {}
 
 
+AGENT_OF = {"load_memory": "FitPlan", "understand_request": "FitPlan", "update_memory": "FitPlan",
+            "check_plan_fit": "check_plan_fit", "coordinator": "Coordinator", "progress_analyst": "Progress Checker",
+            "planner": "Plan Coach", "tools": "Tools", "coach_answer": "Coach", "safety_response": "Safety rule",
+            "acknowledge": "FitPlan", "starter_setup": "Progress Checker", "human_approval": "Approval",
+            "revise": "Plan Coach", "save_plan": "My calendar", "not_saved": "My calendar",
+            "approve_share": "Approval", "finalize": "FitPlan"}
+
+
+def node_summary(name, state, upd):
+    uid = state.get("athlete_id")
+    if name == "load_memory":
+        return f"Loaded {len(upd.get('memories') or {})} private memory records", f"athletes/{uid}/profile"
+    if name == "understand_request":
+        u = upd.get("understanding") or {}
+        dates = f"{upd.get('plan_start')} to {upd.get('plan_end')}" if upd.get("plan_start") else "no dates"
+        return (f"Read the request: plan={u.get('wants_plan')}, question={u.get('asks_question')}, "
+                f"pain={u.get('pain_or_injury')}", dates)
+    if name == "update_memory":
+        log = upd.get("memory_log") or []
+        return (f"Profile updates: {', '.join(x['key'] + ' ' + x['result'] for x in log)}" if log else ""), ""
+    if name == "check_plan_fit":
+        rp = upd.get("replan")
+        if rp is None:
+            return "", ""
+        return ((f"{len(rp['dates'])} upcoming day(s) unsuitable: {', '.join(rp['dates'])}" if rp.get("dates")
+                 else "Saved plan still fits the new check-in"),
+                f"check-in {rp.get('checkin_date', '')}, {rp.get('reason', '')}, plan {rp.get('plan_id', '')} v{rp.get('version', '')}")
+    if name == "coordinator":
+        a = next((e for e in reversed(upd.get("coordinator_log") or []) if e.get("event") in ("assign", "report_back")), None)
+        nxt = upd.get("next_step")
+        if a and a["event"] == "assign":
+            return (f"Assigned: {' -> '.join(AGENTS.get(x, x) for x in a['steps']) or 'nothing'}; next: {AGENTS.get(nxt, nxt)}",
+                    f"why: {a['why']} (decided by {a['by']})")
+        if a:
+            return f"{a['note']}; next: {AGENTS.get(nxt, nxt)}", ""
+        return f"Next: {AGENTS.get(nxt, nxt)}", ""
+    if name == "progress_analyst":
+        r = upd.get("progress_report") or {}
+        e = r.get("evidence") or {}
+        return (f"Tool calls: training history, recovery status, progression targets. Report back: "
+                f"{', '.join(f.get('id', '') for f in r.get('findings', []))}",
+                f"check-in {e.get('checkin_date')}, data {e.get('trust')}, rest score {e.get('readiness')}")
+    if name == "planner":
+        calls = [c["name"] for m in upd.get("messages") or [] if isinstance(m, AIMessage) for c in (m.tool_calls or [])]
+        if calls:
+            return f"Tool calls: {', '.join(calls)}", ""
+        if upd.get("plan"):
+            ch = upd.get("replan_changes")
+            lib = [c for c in (upd.get("library_check") or state.get("library_check") or [])]
+            what = (f"Replanned {', '.join(x['date'] for x in ch)}" if ch else "Plan drafted")
+            what += "; plan check " + ("passed" if not upd.get("plan_issues") else f"found {len(upd['plan_issues'])} issue(s)")
+            cited = sorted(set(re.findall(r"\bR\d\b", upd["plan"])))
+            ev = f"findings {', '.join(cited) or 'none'}"
+            if lib:
+                ev += "; community: " + "; ".join(f"{c['title']} v{c['version']} {'fits' if c['fits'] else 'skipped'}" for c in lib)
+            return what, ev
+        return "", ""
+    if name == "coach_answer":
+        return "Answered the question", ""
+    if name == "safety_response":
+        return "Pain or a medical condition was mentioned: safety reply, no plan", "safety rule in code"
+    if name == "human_approval":
+        if upd.get("approved"):
+            rp = state.get("replan") or {}
+            v = rp.get("version", 1) + 1 if rp.get("dates") else 1
+            return f"{member_name(uid)} approved plan v{v}", f"run {state.get('run_id')}"
+        if upd.get("feedback"):
+            return f"{member_name(uid)} asked for changes: {upd['feedback']}", ""
+        return f"{member_name(uid)} did not approve; nothing saved", ""
+    if name == "save_plan":
+        return "Plan saved to My calendar", f"evidence: report {state.get('progress_report', {}).get('evidence', {}).get('checkin_date', '')}"
+    if name == "not_saved":
+        return "Nothing written; the previous plan stays", ""
+    if name == "approve_share":
+        return f"Share decision: {upd.get('share_status')}", ""
+    return "", ""
+
+
+def result_of(state):
+    st = state.get("status")
+    rp = state.get("replan") or {}
+    if st == "saved":
+        return f"plan v{rp.get('version', 1) + 1} approved" if rp.get("dates") else "plan saved"
+    return {"not_saved": "not saved", "needs_dates": "asked for dates", "reviewed": "progress report",
+            "safety_stop": "safety reply", "no_change": "no change needed"}.get(st, st or ("answered" if state.get("reply") else "done"))
+
+
+def traced(name, fn):
+    def run(state):
+        uid = state.get("athlete_id")
+        rid = new_run_id() if name == "load_memory" else (state.get("run_id") or ACTIVE_RUN.get(uid) or new_run_id())
+        ACTIVE_RUN[uid] = rid
+        if name == "load_memory":
+            trace(uid, "Member", ("New check-in: replan request" if state.get("replan_request")
+                                  else f"Request: {state.get('request', '')}"), "", rid, kind="request")
+        try:
+            upd = fn(state) or {}
+        except GraphInterrupt:
+            trace(uid, AGENT_OF.get(name, name), "Waiting for the member's decision (graph paused)", "", rid, kind="approval")
+            raise
+        except AccessDenied as e:
+            trace(uid, AGENT_OF.get(name, name), f"Access denied: {e}", "", rid, kind="error")
+            raise
+        except Exception as e:
+            trace(uid, AGENT_OF.get(name, name), f"Error: {type(e).__name__}: {e}", "nothing was saved", rid, kind="error")
+            raise
+        what, ev = node_summary(name, state, upd)
+        if what:
+            kind = "approval" if name == "human_approval" else "step"
+            trace(uid, AGENT_OF.get(name, name), what, ev, rid, kind=kind)
+        if name == "finalize":
+            trace(uid, "FitPlan", result_of({**state, **upd}), "", rid, kind="result")
+        if name == "load_memory" or not state.get("run_id"):
+            upd = {**upd, "run_id": rid}
+        return upd
+    return run
+
+
 # ==========================================================================
 # Cell 15b - My calendar: daily check-in, the day's result, sharing a day, saving community workouts
 # ==========================================================================
-# > NEW. A saved plan becomes 7 dated days in the member's private space ("athletes", id, "plans").
-# > Each day the member checks in (sleep, soreness, effort) and ticks every exercise done or not done.
-# > FitPlan writes those sets to the workout log (so next week's Progress Checker sees them), works out
-# > the day's rest score, and shows the result. The Progress Checker then PROPOSES sharing the workout;
-# > the member can edit it and add notes before it is published. Other members can save a shared
-# > workout into their own private space ("athletes", id, "saved_workouts") and edit their copy.
 import sys
 from datetime import timedelta
 
 LIB_NAMES = sorted(pd.read_csv(LIB_PATH)["exercise"], key=len, reverse=True)
 SETS_REPS = re.compile(r"(\d+)\s*[x×]\s*(\d+)")
 KG = re.compile(r"@\s*(\d+(?:\.\d+)?)\s*kg", re.I)
-ECHO_LOGS = True             # also write agent steps to the server log (Render / Colab output)
+ECHO_LOGS = True
 
 
 def server_log(text, prefix=""):
-    """Write captured agent steps to the real server log, even while the app captures stdout."""
     if not ECHO_LOGS or not text:
         return
     for line in str(text).strip().splitlines():
@@ -2729,7 +2966,6 @@ def server_log(text, prefix=""):
 
 
 def parse_item(text):
-    """'Barbell bench press 3x6 @ 85 kg' -> name, sets, reps, kg (name matched to the exercise library)."""
     t = re.sub(r"[*_`]", "", str(text)).strip(" -•·")
     low = t.lower()
     if low.startswith("library:"):
@@ -2746,7 +2982,6 @@ def next_monday(today=None):
 
 
 def make_plan_record(plan_md, start=None, end=None, today=None):
-    """The approved plan as dated days. Without dates (older callers), next Monday to Sunday."""
     if not start:
         s0 = next_monday(today)
         start, end = s0.isoformat(), (s0 + timedelta(days=6)).isoformat()
@@ -2758,15 +2993,15 @@ def make_plan_record(plan_md, start=None, end=None, today=None):
             c = re.sub(r"[*]", "", cells[0]).lower()
             if re.search(rf"\b{key}\b", c) or d.isoformat() in c:
                 return cells
-        if len(rows) == len(dates):                       # same number of rows: take them in order
+        if len(rows) == len(dates):
             return rows[i]
-        if len(dates) <= 7:                               # a 7-day table that names weekdays only
+        if len(dates) <= 7:
             return next((cells for cells in rows if cells[0].lower().strip("* ").startswith(f"{d:%a}".lower())), None)
         return None
     days = []
     for i, d in enumerate(dates):
         cells = row_for(i, d)
-        session, ex, report = (cells[1], cells[2], cells[3]) if cells else ("Rest", "", "")
+        session, ex, report = (unbold(cells[1]), unbold(cells[2]), unbold(cells[3])) if cells else ("Rest", "", "")
         rest = (not cells) or bool(re.search(r"\b(rest|off)\b", session.lower())) or ex.strip() in ("", "-", "—")
         items = [] if rest else [parse_item(x) for x in re.split(r"\s*[;•·\n]\s*", ex) if x.strip() not in ("", "-", "—")]
         days.append({"day": f"{d:%A}", "date": d.isoformat(), "session": session,
@@ -2782,7 +3017,6 @@ def list_plans(uid):
 
 
 def readiness_on(uid, day_iso):
-    """The rest score for one day, against the member's own earlier days."""
     m = pd.read_csv(METRICS_PATH)
     m = m[m["athlete_id"] == uid].sort_values("date")
     row = m[m["date"] == day_iso]
@@ -2795,7 +3029,6 @@ def readiness_on(uid, day_iso):
 
 
 def complete_day(uid, plan_id, idx, done_labels, sleep, soreness, rhr=None, hrv=None, rpe=8):
-    """Save a day's check-in and ticks. Returns (result, proposed record id or None, message)."""
     me = ("member", uid)
     plan = gateway.private_get(me, uid, "plans", plan_id)
     if not plan:
@@ -2838,7 +3071,99 @@ def complete_day(uid, plan_id, idx, done_labels, sleep, soreness, rhr=None, hrv=
     rid = None
     if done_labels and (get_profile(uid) or {}).get("share_suggestions"):
         rid = suggest_day_share(uid, plan_id, idx, "progress_analyst")
-    return result, rid, ""
+    with contextlib.redirect_stdout(io.StringIO()):
+        fit = plan_fit_check(uid)
+    if fit:
+        gateway.log(me, "check_plan_fit", f"{uid}/plans/{fit['plan_id']}", True,
+                    f"{len(fit['dates'])} upcoming day(s) no longer fit: {fit['reason']}")
+    return {**result, "replan": fit}, rid, ""
+
+
+LIGHT_WORDS = re.compile(r"\b(light|lighter|recovery|mobility|deload|easy|rest|walk)\b", re.I)
+EASY_DAY = re.compile(r"\b(recovery|mobility|deload|rest|walk)\b", re.I)
+REPLAN_LOOKAHEAD_DAYS = 3
+REPLAN_LOAD_CUT = 0.85
+
+
+def plan_fit_check(uid, recovery=None):
+    rec = recovery or get_recovery_status.invoke({"athlete_id": uid})
+    if not rec.get("has_data"):
+        return None
+    zone, sore = rec.get("zone"), rec.get("soreness_1_5") or 0
+    if zone == "green" and sore < 4:
+        return None
+    today = member_today(uid)
+    horizon = (today + timedelta(days=REPLAN_LOOKAHEAD_DAYS)).isoformat()
+    upcoming = []
+    for day, (p_, i) in sorted(day_map(uid).items()):
+        d = p_["days"][i]
+        done_for_this = p_.get("replan_checkin") == rec.get("date") and day in (p_.get("changed_days") or [])
+        if today.isoformat() < day <= horizon and not d["rest"] and not EASY_DAY.search(d["session"]) and not done_for_this:
+            upcoming.append((day, p_, d))
+    if not upcoming:
+        return None
+    first_plan = upcoming[0][1]
+    picked = [u for u in upcoming if u[1]["plan_id"] == first_plan["plan_id"]][:2 if zone == "red" else 1]
+    reason = f"rest score {rec.get('readiness')} ({zone})" + (f", soreness {sore:g}/5" if sore else "")
+    if rec.get("trust") not in ("trusted", None):
+        reason += f"; {rec.get('data_note')}"
+    return {"plan_id": first_plan["plan_id"], "version": first_plan.get("version", 1),
+            "dates": [u[0] for u in picked], "sessions": {u[0]: u[2]["session"] for u in picked},
+            "reason": reason, "checkin_date": rec.get("date"), "readiness": rec.get("readiness"), "zone": zone,
+            "trust": rec.get("trust")}
+
+
+def check_plan_fit(state: PlanState) -> PlanState:
+    if not state.get("replan_request"):
+        return {}
+    uid = state["athlete_id"]
+    fit = plan_fit_check(uid)
+    if not fit:
+        print("  [check_plan_fit] the saved plan still fits the new check-in")
+        return {"replan": {}, "status": "no_change",
+                "reply": "Your plan still fits your latest check-in, so nothing needs to change."}
+    old = gateway.private_get(("member", state["session_user"]), uid, "plans", fit["plan_id"])
+    print(f"  [check_plan_fit] {len(fit['dates'])} upcoming day(s) no longer fit: {', '.join(fit['dates'])} ({fit['reason']})")
+    return {"replan": fit, "plan_start": old["week_start"], "plan_end": old["week_end"], "plan_dates_note": {}}
+
+
+def _row_date(cells, d):
+    key = f"{d.day} {d:%b}".lower()
+    c = re.sub(r"[*]", "", cells[0]).lower()
+    return bool(re.search(rf"\b{key}\b", c)) or d.isoformat() in c
+
+
+def lighten(cells):
+    day, sess, ex, rep_ = (cells + ["", "", "", ""])[:4]
+    if EASY_DAY.search(sess):
+        return [day, sess, ex, rep_]
+    def cut(m):
+        kg = float(m.group(1)) * REPLAN_LOAD_CUT
+        return f"@ {round(kg / 2.5) * 2.5:g} kg"
+    ex = re.sub(r"@\s*(\d+(?:\.\d+)?)\s*kg", cut, ex)
+    ex = re.sub(r"(\d+)\s*[x×]\s*(\d+)", lambda m: f"{max(2, int(m.group(1)) - 1)}x{m.group(2)}", ex)
+    return [day, sess if re.search(r"\blight", sess, re.I) else f"{sess} (lighter)", ex, rep_]
+
+
+def merge_replan(old_md, new_md, dates):
+    old_rows, new_rows = plan_rows(old_md), plan_rows(new_md)
+    dd = [date.fromisoformat(x) for x in dates]
+    changes, out = [], []
+    for cells in old_rows:
+        hit = next((d for d in dd if _row_date(cells, d)), None)
+        if hit:
+            new = next((c for c in new_rows if _row_date(c, hit)), None) or cells
+            new = lighten([cells[0]] + new[1:])
+            changes.append({"date": hit.isoformat(), "before": {"session": cells[1], "exercises": cells[2]},
+                            "after": {"session": new[1], "exercises": new[2]}})
+            out.append(new)
+        else:
+            out.append(cells)
+    ready = next((l for l in new_md.splitlines() if l.lower().strip("*# ").startswith("readiness")), "")
+    why = next((l for l in new_md.splitlines() if l.lower().strip("* ").startswith("why this plan")), "")
+    table = ["| Date | Session | Exercises (sets x reps @ kg) | Report |", "|---|---|---|---|"]
+    table += ["| " + " | ".join(c[:4]) + " |" for c in out]
+    return "\n".join([ready, ""] + table + ["", why]).strip(), changes
 
 
 DAY_SHARE_PROMPT = """You are the Progress Checker in a gym coaching team. A member just finished this workout:
@@ -2848,7 +3173,6 @@ Suggest sharing it with the community. Return JSON only, no code fence:
 
 
 def suggest_day_share(uid, plan_id, idx, role="progress_analyst"):
-    """The Progress Checker (or the member) proposes the day's workout for the community: saved as PENDING."""
     plan = gateway.private_get(("member", uid), uid, "plans", plan_id)
     day, key = plan["days"][idx], f"{plan_id}:{idx}"
     for r in gateway.library_all(("member", uid)):
@@ -2860,8 +3184,8 @@ def suggest_day_share(uid, plan_id, idx, role="progress_analyst"):
         return None
     exercises = [f"{it['name']} x {it['sets']}x{it['reps']}" if it["sets"] else it["name"] for it in done]
     result = f"{ck.get('done')} of {ck.get('total')} exercises done, rest score {ck.get('readiness')}"
-    out = parse_json(llm.invoke(DAY_SHARE_PROMPT.format(session=day["session"], date=day["date"],
-                                                        exercises="; ".join(exercises), result=result)).content)
+    out = parse_json(llm_call(llm, DAY_SHARE_PROMPT.format(session=day["session"], date=day["date"],
+                                                        exercises="; ".join(exercises), result=result), "day_share").content)
     title = str(out.get("title") or f"{re.sub(r'[(].*?[)]', '', day['session']).strip()} workout").strip()[:60]
     lib = pd.read_csv(LIB_PATH).set_index("exercise")
     eq = sorted({lib.loc[it["name"], "equipment"] for it in done if it["name"] in lib.index})
@@ -2876,7 +3200,6 @@ def suggest_day_share(uid, plan_id, idx, role="progress_analyst"):
 
 
 def save_copy(uid, rid):
-    """A member saves someone else's shared workout into their OWN private space. The original is unchanged."""
     me = ("member", uid)
     rec = next((r for r in gateway.library_search(me, "any") if r["record_id"] == rid), None)
     if not rec:
@@ -2893,7 +3216,6 @@ def save_copy(uid, rid):
 
 
 def update_copy(uid, rid, exercises, my_notes):
-    """The member edits THEIR copy; each edit is a new version of the copy."""
     me = ("member", uid)
     copy = gateway.private_get(me, uid, "saved_workouts", rid)
     if not copy:
@@ -2913,7 +3235,6 @@ def list_copies(uid):
 
 
 def load_sample_history(uid):
-    """Give a NEW member 4 weeks of invented workouts and check-ins that end last week."""
     log = pd.read_csv(LOG_PATH)
     if (log["athlete_id"] == uid).any():
         return "You already have workouts, so no sample data was added."
@@ -2936,14 +3257,6 @@ print("My calendar ready. Plan parsing example:", parse_item("Barbell Bench Pres
 # ==========================================================================
 # Cell 15c - AGENT 3: the Coordinator (decides which agent works on what)
 # ==========================================================================
-# > NEW (professor's feedback). The Coordinator sits in the middle of the team:
-# >   1. It reads each request and ASSIGNS the work: which agents, in which order, and why
-# >      (an LLM decision, checked by code rules).
-# >   2. Every agent REPORTS BACK to the Coordinator when it finishes.
-# >   3. The Coordinator then DISPATCHES the next step: it hands the Progress Checker's
-# >      ProgressReport to the Plan Coach, sends a finished plan to the member for approval,
-# >      or ends the run. Every decision is printed and kept in state["coordinator_log"].
-# > Safety stays in code: pain or a medical condition always goes to the safety reply.
 AGENTS = {"progress_analyst": "Progress Checker", "planner": "Plan Coach", "coach_answer": "Coach",
           "safety_response": "Safety reply", "acknowledge": "Profile update", "starter_setup": "Starter week",
           "human_approval": "Member approval", "finalize": "Finish", "ask_dates": "Ask for the plan dates"}
@@ -2971,7 +3284,6 @@ also asks a question, put "coach_answer" first."""
 
 
 def fallback_steps(u):
-    """Code rules used when the model's answer can't be used (the same rules as Project 1's Route 1)."""
     steps = ["coach_answer"] if u.get("asks_question") else []
     if u.get("wants_plan"):
         steps += ["progress_analyst", "planner"]
@@ -2979,30 +3291,37 @@ def fallback_steps(u):
 
 
 def plan_work(state):
-    """The Coordinator's assignment: (steps, why, decided_by)."""
     u = state["understanding"]
+    if state.get("replan_request"):
+        rp = state.get("replan") or {}
+        if not rp.get("dates"):
+            return [], "the new check-in does not change any upcoming day, so no agent is needed", "Coordinator (reassessment rule)"
+        return (["progress_analyst", "planner"],
+                f"new check-in on {rp.get('checkin_date')} ({rp.get('reason')}) makes {len(rp['dates'])} upcoming day(s) unsuitable, "
+                "so the Progress Checker reassesses the evidence and the Plan Coach replans only those days",
+                "Coordinator (reassessment rule)")
     if u.get("pain_or_injury"):
         return ["safety_response"], "the member mentioned pain or a medical condition, so the safety rule applies", "safety rule (code)"
     with contextlib.redirect_stdout(io.StringIO()):
         has_history = get_training_history.invoke({"athlete_id": state["athlete_id"]})["has_history"]
-    out = parse_json(llm.invoke(COORDINATOR_PROMPT.format(
+    out = parse_json(llm_call(llm, COORDINATOR_PROMPT.format(
         request=state["request"], has_history=has_history,
-        understanding=json.dumps({k: u.get(k) for k in ["wants_plan", "asks_question", "topic"]}))).content)
+        understanding=json.dumps({k: u.get(k) for k in ["wants_plan", "asks_question", "topic"]})), "coordinator").content)
     steps = [str(x) for x in (out.get("steps") or []) if str(x) in ASSIGNABLE] if isinstance(out, dict) else []
     why, by = str(out.get("why") or "").strip() if isinstance(out, dict) else "", "Coordinator (LLM)"
     if not steps:
         steps, why, by = fallback_steps(u), "the model's answer could not be used, so the code rules decided", "code rules"
-    steps = list(dict.fromkeys(steps))                       # checks in code on the LLM's choice:
+    steps = list(dict.fromkeys(steps))
     if "acknowledge" in steps and len(steps) > 1:
-        steps.remove("acknowledge")                          # real work beats a plain acknowledgement
+        steps.remove("acknowledge")
     if "planner" in steps and "progress_analyst" not in steps:
-        steps.insert(steps.index("planner"), "progress_analyst")   # no plan without a ProgressReport
+        steps.insert(steps.index("planner"), "progress_analyst")
     if "coach_answer" in steps:
         steps = ["coach_answer"] + [x for x in steps if x != "coach_answer"]
     if not has_history and "progress_analyst" in steps:
         steps = [("starter_setup" if x == "progress_analyst" else x) for x in steps if not (x == "progress_analyst" and "planner" not in steps)]
         why += " (no workouts logged yet, so a starter week replaces the review)"
-    if "planner" in steps and not state.get("plan_start"):         # a plan, but no usable dates: ask, don't guess
+    if "planner" in steps and not state.get("plan_start"):
         steps = [x for x in steps if x not in ("progress_analyst", "starter_setup", "planner")] + ["ask_dates"]
         kind = (state.get("plan_dates_note") or {}).get("kind")
         why = ("the member wants a plan but " + ({"past": "the start date has passed", "too_long": "asked for more than a month",
@@ -3013,9 +3332,8 @@ def plan_work(state):
 
 
 def team_log(state, event, details):
-    """Saves one Coordinator decision in the audit log, so the Team log on My data survives a restart."""
     store.put(("audit", "log"), f"{time.time_ns()}",
-              {"time": datetime.now().isoformat(timespec="seconds"), "role": "coordinator",
+              {"time": now_for(state["athlete_id"]).isoformat(timespec="seconds"), "role": "coordinator",
                "acting_for": state["athlete_id"], "action": event, "target": details, "allowed": True,
                "note": (state.get("request") or "")[:80]})
 
@@ -3023,12 +3341,12 @@ def team_log(state, event, details):
 def coordinator(state: PlanState) -> PlanState:
     log = list(state.get("coordinator_log") or [])
     order, last, upd = state.get("work_order"), state.get("last_step") or "", {}
-    if order is None:                                        # a new request: assign the work
+    if order is None:
         order, why, by = plan_work(state)
         print(f"  [coordinator] assigns: {' -> '.join(AGENTS[x] for x in order)}  ({by}: {why})")
         log.append({"event": "assign", "steps": order, "why": why, "by": by})
         team_log(state, "Assigned", f"{' -> '.join(AGENTS[x] for x in order)} (why: {why})")
-    else:                                                    # an agent reported back
+    else:
         rep_ = state.get("progress_report") or {}
         note = {"progress_analyst": f"Progress Checker reported back with a ProgressReport ({len(rep_.get('findings', []))} findings)",
                 "starter_setup": "Starter week prepared (no workouts to review yet)",
@@ -3041,7 +3359,7 @@ def coordinator(state: PlanState) -> PlanState:
         team_log(state, "Report back", note)
         if last == "revise":
             order = ["planner"] + list(order)
-    if order and order[0] == "ask_dates":                            # ask the member which dates to plan
+    if order and order[0] == "ask_dates":
         ask = ask_dates_text(state.get("plan_dates_note") or {}, state.get("date_answer") or "", state_today(state))
         prev = state.get("reply") or ""
         upd = {"reply": (prev + "\n\n---\n\n" + ask) if prev else ask, "status": "needs_dates"}
@@ -3057,7 +3375,7 @@ def coordinator(state: PlanState) -> PlanState:
         if state.get("plan") and last == "planner":
             nxt = "human_approval"
         elif state.get("progress_report", {}).get("findings") and not state.get("plan"):
-            rep_ = state["progress_report"]                # progress question only: the report is the answer
+            rep_ = state["progress_report"]
             lines = "\n".join(f"- **{f.get('topic')}:** {f.get('finding')} → {f.get('action')}" for f in rep_["findings"])
             upd = {"reply": f"{rep_.get('summary', '')}\n\n{lines}", "status": "reviewed"}
             nxt = "finalize"
@@ -3070,7 +3388,6 @@ def coordinator(state: PlanState) -> PlanState:
 
 def route_from_coordinator(state: PlanState) -> Literal["safety_response", "coach_answer", "acknowledge", "starter_setup",
                                                         "progress_analyst", "planner", "human_approval", "finalize"]:
-    """The Coordinator's dispatch decides where the graph goes next."""
     return state["next_step"]
 
 
@@ -3081,26 +3398,26 @@ print("Coordinator ready. Example (no model call): fallback for a plan + meal qu
 # ==========================================================================
 # Cell 16 - Build the graph with the SQLite checkpointer
 # ==========================================================================
-# > 17 nodes. The Coordinator (Agent 3) assigns work and every agent reports back to it; conditional
-# > routes: Coordinator dispatch, planner loop, member decision, share needed?. Conversations are checkpointed in fitplan_checkpoints.db.
 def build_app(checkpoint_path=CHECKPOINT_DB, the_store=None):
     b = StateGraph(PlanState)
     for name, fn in [("load_memory", load_memory), ("understand_request", understand_request),
-                     ("update_memory", update_memory), ("coordinator", coordinator), ("safety_response", safety_response),
+                     ("update_memory", update_memory), ("check_plan_fit", check_plan_fit),
+                     ("coordinator", coordinator), ("safety_response", safety_response),
                      ("acknowledge", acknowledge), ("coach_answer", coach_answer), ("starter_setup", starter_setup),
                      ("progress_analyst", progress_analyst), ("planner", planner), ("tools", ToolNode(plan_tools)),
                      ("human_approval", human_approval), ("revise", revise), ("save_plan", save_plan),
                      ("not_saved", not_saved), ("approve_share", approve_share), ("finalize", finalize)]:
-        b.add_node(name, fn)
+        b.add_node(name, fn if name == "tools" else traced(name, fn))
     b.add_edge(START, "load_memory")
     b.add_edge("load_memory", "understand_request")
     b.add_edge("understand_request", "update_memory")
-    b.add_edge("update_memory", "coordinator")                # every request goes to the Coordinator first
+    b.add_edge("update_memory", "check_plan_fit")
+    b.add_edge("check_plan_fit", "coordinator")
     b.add_conditional_edges("coordinator", route_from_coordinator,
                             ["safety_response", "coach_answer", "acknowledge", "starter_setup", "progress_analyst",
                              "planner", "human_approval", "finalize"])
     for agent in ["progress_analyst", "starter_setup", "coach_answer", "revise"]:
-        b.add_edge(agent, "coordinator")                       # agents report back to the Coordinator
+        b.add_edge(agent, "coordinator")
     b.add_conditional_edges("planner", route_after_planner, ["tools", "planner", "coordinator"])
     b.add_edge("tools", "planner")
     b.add_conditional_edges("human_approval", route_after_approval, ["save_plan", "revise", "not_saved"])
@@ -3121,10 +3438,6 @@ print("Graph compiled:", len(app.get_graph().nodes) - 2, "nodes; checkpoints in"
 # ==========================================================================
 # Cell 17 - Test members and test library records (created for the tests, removed after)
 # ==========================================================================
-# > There are no demo accounts. The tests create two TEST members with invented training
-# > data and four library records made through the SAME gateway rules the app uses:
-# > proposed -> approved -> corrected (v2), one flagged out of date, one waiting for approval.
-# > remove_test_members() deletes all of it again (Cell 22), so only real members remain.
 TEST_LIB = ["test-lib-001", "test-lib-002", "test-lib-003", "test-lib-004"]
 
 
@@ -3152,7 +3465,7 @@ def seed_test_library():
              "exercises": ["smith machine squat x 4x8", "leg press x 3x12", "seated leg curl x 3x12"],
              "why": "member A's older leg day"})
         gateway.library_decide(("member", A), r3, True)
-        gateway.review_library()            # smith machine squat is not in the exercise library -> out of date
+        gateway.review_library()
         gateway.library_propose(("progress_analyst", A), A, {"record_id": "test-lib-004", "title": "Hotel-room bodyweight session (test)",
              "minutes": 30, "equipment": "bodyweight", "level": "beginner",
              "exercises": ["push-up x 3x12", "split squat x 3x10", "glute bridge x 3x15", "plank x 3x40s"],
@@ -3161,7 +3474,6 @@ def seed_test_library():
 
 
 def remove_test_members():
-    """Delete every trace of the test members: accounts, memory, library records, log rows, conversations."""
     ids = TEST_IDS + ["test-member-C"]
     with db() as conn:
         for t in ["password_resets", "email_codes", "google_links", "google_events", "oauth_states", "cal_conn",
@@ -3189,14 +3501,14 @@ def remove_test_members():
     for path in [LOG_PATH, METRICS_PATH]:
         df = pd.read_csv(path)
         df[~df["athlete_id"].astype(str).str.startswith("test-member-")].to_csv(path, index=False)
+    with trace_lock:
+        trace_conn.execute("DELETE FROM traces WHERE user_id LIKE 'test-member-%'")
     return f"removed test members, their records and {len(tids)} test conversations"
 
 
 # ==========================================================================
 # Cell 17b - Restart check helpers
 # ==========================================================================
-# > memory_counts() reads the files from THIS process; fresh_process_counts() starts a
-# > brand-new Python process that opens only the saved files. Used by test P2-T8 and the app.
 import sys
 import subprocess
 
@@ -3224,7 +3536,6 @@ RESTART_KEYS = ["me", "members", "private_items", "library", "versions", "paused
 
 
 def memory_counts(tid, uid):
-    """What THIS process sees in the saved files."""
     out = {"pid": os.getpid()}
     spaces = [ns for ns in store.list_namespaces(prefix=("athletes",), limit=10000) if ns[-1] == "profile"]
     out["members"] = len(spaces)
@@ -3238,7 +3549,6 @@ def memory_counts(tid, uid):
 
 
 def fresh_process_counts(tid, uid):
-    """Start a NEW Python process that opens only the saved files and reports what it finds."""
     r = subprocess.run([sys.executable, "-c", RESTART_SCRIPT, MEMORY_DB, CHECKPOINT_DB, tid or "", uid or ""],
                        capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
@@ -3249,8 +3559,6 @@ def fresh_process_counts(tid, uid):
 # ==========================================================================
 # Cell 30 - Interface: look and feel (Ocean Blue)
 # ==========================================================================
-# > A light, friendly theme. Plain words on screen; technical names only behind
-# > "Behind the scenes" switches for the instructor.
 import gradio as gr
 
 THEME = gr.themes.Base(primary_hue=gr.themes.colors.blue, neutral_hue=gr.themes.colors.slate,
@@ -3287,7 +3595,6 @@ footer {display: none !important}
 .logo .mark {width:36px; height:36px; border-radius:10px; background:#2563EB; color:#fff;
              display:flex; align-items:center; justify-content:center}
 .signed {font-size:14px; color:#5B6B82} .signed b {color:#0F172A}
-/* sign-in page */
 .brand {background:#2563EB !important; border-radius:18px !important; padding:40px 44px !important; color:#fff}
 .brand * {color:#fff}
 .brand h1 {font-size:34px; line-height:1.15; margin:18px 0 12px; font-weight:800}
@@ -3318,7 +3625,6 @@ footer {display: none !important}
 .linkbtn, button.linkbtn {align-self:flex-end; width:auto !important; min-width:0 !important; background:none !important;
           border:0 !important; box-shadow:none !important; color:#2563EB !important; font-weight:600 !important; padding:2px 4px !important}
 .big button, button.big {height:48px !important; font-size:15px !important; font-weight:700 !important}
-/* profile wizard */
 .steps {display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:10px; margin:8px 0 4px}
 .steps div {display:flex; flex-direction:column; gap:8px; font-size:13px; font-weight:600; color:#5B6B82}
 .steps div span {height:6px; border-radius:999px; background:#E2E8F0}
@@ -3369,8 +3675,6 @@ BRAND = """
   </div>
 </div>"""
 
-# Eye button: switches a password box between hidden and visible in the browser
-# (no server call, so the password never leaves the page for this).
 EYE_JS = """(...args) => {
   const ids = %s;
   let show = false;
@@ -3422,8 +3726,6 @@ print("Interface theme ready.")
 # ==========================================================================
 # Cell 31 - Interface: dashboard pieces (your AI team at work)
 # ==========================================================================
-# > The dashboard streams the graph step by step (app.stream), so the member SEES the
-# > Progress Checker work, the report being handed over, and the Plan Coach work.
 DASH_CSS = """
 .greet {display:flex; flex-wrap:wrap; gap:14px; align-items:stretch}
 .greet .hello {flex:2 1 380px} .greet .hello h1 {margin:0; font-size:28px; font-weight:800}
@@ -3496,7 +3798,7 @@ def greet_html(uid):
     prof = get_profile(uid) or {}
     r = get_recovery_status.invoke({"athlete_id": uid})
     h = get_training_history.invoke({"athlete_id": uid})
-    hour = now_for(uid).hour                         # the member's own clock, not the server's
+    hour = now_for(uid).hour
     hello = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
     if r.get("has_data"):
         col = {"green": "#16A34A", "yellow": "#D97706", "red": "#DC2626"}[r["zone"]]
@@ -3516,7 +3818,6 @@ def greet_html(uid):
 
 def team_html(checker="ready", coach="ready", checker_now="Waiting for your request",
               coach_now="Waiting for your request", handed=False, co=None, order=None, qa=None):
-    """The AI team: the Coordinator bar on top, then the agent cards it assigned (Option 1 design)."""
     lab = {"ready": "Ready", "working": "Working", "done": "Done", "waiting": "Waiting", "skip": "Not needed"}
     dots = "<span class='dots'><i></i><i></i><i></i></span>"
     jobs = [x for x in (order or []) if x in ("coach_answer", "progress_analyst", "starter_setup", "planner")]
@@ -3590,7 +3891,68 @@ def report_html(rep):
             f"<div style='font-size:14px;color:#334155'>{esc(rep.get('summary', ''))}</div><ul style='padding-left:18px'>{items}</ul></div>")
 
 
-def plan_html(plan_md, status, feedback="", dates=""):
+def evidence_html(ev):
+    if not ev or not ev.get("trust"):
+        return ""
+    t = ev["trust"]
+    chip = {"trusted": ("g", f"Fresh · {ev.get('checkin_date') or 'today'}"), "out of date": ("y", "Out of date"),
+            "conflicting": ("r", "Conflicting"), "missing": ("y", "No check-in yet")}.get(t, ("y", t))
+    detail = ev.get("data_note") or ""
+    if t == "trusted":
+        bits = [f"sleep {ev['sleep']:g} h" if ev.get("sleep") is not None else "",
+                f"soreness {ev['soreness']:g}/5" if ev.get("soreness") is not None else "",
+                f"rest score {ev['readiness']}" if ev.get("readiness") is not None else "", "trusted"]
+        detail = " · ".join(b for b in bits if b)
+    return (f"<div class='evline'><b>Recovery data:</b> <span class='chip {chip[0]}'>{esc(chip[1])}</span> "
+            f"<span class='evd'>{esc(detail)}</span></div>")
+
+
+def libcheck_html(checks):
+    if not checks:
+        return ""
+    rows = ""
+    for c in checks:
+        res = (f"<span class='chip g'>Used · {date.fromisoformat(c['used_on']):%a %-d %b}</span>" if c.get("used_on")
+               else "<span class='chip g'>Fits</span>" if c["fits"] else "<span class='chip r'>Skipped</span>")
+        rows += (f"<tr><td>{esc(c['title'])} (v{c['version']})</td><td>{esc(c['shared_by'])}</td><td>{res}</td>"
+                 f"<td>{esc(c['why'])}</td></tr>")
+    return ("<div class='libcheck'><b>Community workouts checked for you</b><table><tr><th>Workout</th><th>Shared by</th>"
+            f"<th>Result</th><th>Why</th></tr>{rows}</table></div>")
+
+
+def replan_html(rp):
+    if not rp or not rp.get("changes"):
+        return ""
+    v = rp.get("new_version", 2)
+    cards = ""
+    for ch in rp["changes"]:
+        d = date.fromisoformat(ch["date"])
+        b_ex = "<br>".join(esc(unbold(x)) for x in re.split(r"\s*;\s*", ch["before"]["exercises"]) if x.strip())
+        a_ex = "<br>".join(esc(unbold(x)) for x in re.split(r"\s*;\s*", ch["after"]["exercises"]) if x.strip())
+        cards += (f"<div class='cmp'><div class='cday old'><span class='chip r'>Before (v{v - 1})</span>"
+                  f"<h4>{d:%a %-d %b} · {esc(unbold(ch['before']['session']))}</h4><div class='cex'>{b_ex}</div></div>"
+                  f"<div class='carrow'>&rarr;</div><div class='cday new'><span class='chip b'>After (v{v})</span>"
+                  f"<h4>{d:%a %-d %b} · {esc(unbold(ch['after']['session']))}</h4><div class='cex'>{a_ex}</div></div></div>")
+    names = {"google": "Google Calendar", "email": "email invites", "link": "calendar link"}
+    cal = (f"<b>{len(rp['changes'])} calendar event(s) will be updated</b> ({names.get(rp.get('calendar'), rp.get('calendar'))})"
+           if rp.get("calendar") else "My calendar will be updated")
+    return (f"<div class='replanbox'><div class='rptop'><b>Plan v{v - 1} &rarr; v{v}</b><span>{len(rp['changes'])} day(s) changed · "
+            f"the rest stay the same</span></div><div class='rpwhy'>Why: {esc(rp.get('reason', ''))}</div>{cards}"
+            f"<div class='rpcal'>&#128197; If you approve: {cal}. Version {v - 1} is kept in your history.</div></div>")
+
+
+def replan_banner_html(fit):
+    if not fit:
+        return ""
+    days = ", ".join(f"<b>{date.fromisoformat(x):%a %-d %b} · {esc(unbold(fit['sessions'].get(x, '')))}</b>" for x in fit["dates"])
+    n = len(fit["dates"])
+    return (f"<div class='rpbanner'><div class='rpt'>&#9888; Your new check-in changes {n} upcoming day{'s' if n > 1 else ''}</div>"
+            f"<div>Your {esc(fit['reason'])}. {days} {'is' if n == 1 else 'are'} no longer a good fit. Your AI team can make a "
+            "lighter version for you to approve.</div><div class='rpsmall'>Nothing changes until you approve. Your calendar stays "
+            "as it is for now.</div></div>")
+
+
+def plan_html(plan_md, status, feedback="", dates="", evidence=None, checks=None, replan=None):
     if not plan_md:
         return ""
     rows = plan_rows(plan_md)
@@ -3599,20 +3961,45 @@ def plan_html(plan_md, status, feedback="", dates=""):
     cards = ""
     for day, sess, ex, rep in rows:
         rest = bool(re.search(r"\brest\b", sess.lower())) or ex.strip() in ("", "-")
-        items = "<br>".join(esc(p.strip()) for p in re.split(r"\s*;\s*", ex) if p.strip() and p.strip() != "-")
-        cards += (f"<div class='dcard {'rest' if rest else ''}'><div class='d'>{esc(day)}<span>{'' if rest else esc(rep)}</span></div>"
-                  f"<div class='ss'>{esc(sess)}</div><div class='ex'>{items or 'Recover, walk, stretch'}</div></div>")
+        items = "<br>".join(esc(unbold(p.strip())) for p in re.split(r"\s*;\s*", ex) if p.strip() and p.strip() != "-")
+        cards += (f"<div class='dcard {'rest' if rest else ''}'><div class='d'>{esc(unbold(day))}<span>{'' if rest else esc(unbold(rep))}</span></div>"
+                  f"<div class='ss'>{esc(unbold(sess))}</div><div class='ex'>{items or 'Recover, walk, stretch'}</div></div>")
     if not rows:
-        cards = f"<div style='white-space:pre-wrap'>{esc(plan_md)}</div>"
+        cards = f"<div style='white-space:pre-wrap'>{esc(unbold(plan_md))}</div>"
     st = {"pending": ("wait", "Waiting for your OK"), "saved": ("saved", "Saved to your calendar"),
           "not_saved": ("no", "Not saved")}.get(status, ("wait", "Waiting for your OK"))
+    if replan and replan.get("changes") and status == "not_saved":
+        st = ("no", f"Kept plan v{replan.get('new_version', 2) - 1}")
     fb = (f"<div class='okbox' style='margin-bottom:10px'>Updated with your request: &ldquo;{esc(feedback)}&rdquo;</div>"
           if feedback else "")
+    title = (f"Your updated plan (v{replan.get('new_version', 2)})" if replan and replan.get("changes") else "Your plan")
     return (f"<div class='panel' style='border:2px solid {'#16A34A' if status == 'saved' else '#F5D48A'}'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px'>"
-            f"<h3 style='margin:0'>Your plan{': ' + esc(dates) if dates else ''}</h3><span class='pstatus {st[0]}'>{st[1]}</span></div>"
-            f"<div style='color:#B45309;font-size:13.5px;margin-bottom:10px'>{esc(ready)}</div>{fb}<div class='days'>{cards}</div>"
-            + (f"<div class='why'><b>Why this plan:</b> {esc(why)}</div>" if why else "") + "</div>")
+            f"<h3 style='margin:0'>{title}{': ' + esc(dates) if dates else ''}</h3><span class='pstatus {st[0]}'>{st[1]}</span></div>"
+            f"{replan_html(replan)}{evidence_html(evidence)}"
+            f"<div style='color:#B45309;font-size:13.5px;margin-bottom:10px'>{esc(unbold(ready))}</div>{fb}<div class='days'>{cards}</div>"
+            + (f"<div class='why'><b>Why this plan:</b> {esc(unbold(why))}</div>" if why else "")
+            + libcheck_html(checks) + "</div>")
+
+
+def trace_frame(uid, run_id):
+    rows = read_traces(("member", uid), uid, run_id) if run_id else []
+    return pd.DataFrame([[r["time"][11:19], r["agent"], r["action"], r["evidence"] or ""] for r in rows]
+                        or [["", "", "(pick a run)", ""]], columns=["Time", "Agent / step", "What happened", "Evidence used"])
+
+
+def trace_files(uid, run_id):
+    rows = read_traces(("member", uid), uid, run_id) if run_id else []
+    if not rows:
+        return None, None
+    folder = os.path.join(tempfile.gettempdir(), "fitplan_traces", uid)
+    os.makedirs(folder, exist_ok=True)
+    keep = ["run_id", "time", "agent", "action", "evidence", "kind"]
+    csv_path, json_path = os.path.join(folder, f"{run_id}.csv"), os.path.join(folder, f"{run_id}.json")
+    pd.DataFrame([{k: r[k] for k in keep} for r in rows]).to_csv(csv_path, index=False)
+    with open(json_path, "w") as f:
+        json.dump([{k: r[k] for k in keep} for r in rows], f, indent=1)
+    return csv_path, json_path
 
 
 def share_html(rec):
@@ -3628,11 +4015,11 @@ def share_html(rec):
             "rest scores and the weights you lifted.</div></div></div>")
 
 
-# Friendly words for each step of the graph (the "Behind the scenes" switch shows the technical name)
 STEP_WORDS = {
     "load_memory": ("Loaded what your coach remembers about you", "FitPlan"),
     "understand_request": ("Understood your request", "FitPlan"),
     "update_memory": ("Updated your profile where needed", "FitPlan"),
+    "check_plan_fit": ("Checked your upcoming days against your new check-in", "FitPlan"),
     "progress_analyst": ("Read your workouts, rest score and every lift, then wrote your progress report", "Progress Checker"),
     "planner": ("Planned your week from the report", "Plan Coach"),
     "tools": ("Looked up your targets and the community library", "Plan Coach"),
@@ -3653,8 +4040,6 @@ print("Dashboard pieces ready.")
 # ==========================================================================
 # Cell 32 - Interface: Community, Privacy, My data and Restart check pages
 # ==========================================================================
-# > Every page reads the REAL files through the same MemoryGateway the agents use,
-# > so what the member sees is exactly what the rules allow.
 import sys
 import subprocess
 
@@ -3700,7 +4085,7 @@ def record_key(r):
 def community_choices(uid, filt="All"):
     want = FILTERS.get(filt)
     recs = sorted(gateway.library_all(("member", uid)), key=lambda r: (r.get("shared_at") or r["created_at"], r["version"]),
-                  reverse=True)                     # newest first
+                  reverse=True)
     out = []
     for r in recs:
         if want and r["status"] != want:
@@ -3746,9 +4131,7 @@ def pending_for(uid):
     return recs[0] if recs else None
 
 
-# ---------------- Privacy ----------------
 def other_members(uid):
-    """Every other real member, most recently signed in first (test members are never listed)."""
     with db() as conn:
         rows = conn.execute("SELECT user_id FROM users WHERE user_id != ? AND user_id NOT LIKE 'test-member-%' "
                             "ORDER BY COALESCE(last_login, created_at) DESC", (uid,)).fetchall()
@@ -3756,13 +4139,11 @@ def other_members(uid):
 
 
 def other_member(uid):
-    """The member used for the 'try to read someone else's data' check (any other member works)."""
     others = other_members(uid) or [m for m in TEST_IDS if m != uid]
     return others[0] if others else "another-member"
 
 
 def spaces_html(uid, tech=False):
-    """Your own space (unlocked), every other member's space (locked), and the shared library."""
     n = len(other_members(uid))
     yours = ("<div class='space mine'><div style='display:flex;justify-content:space-between'><b>Your private space</b>"
              "<span class='badge' style='background:#DCFCE7;color:#166534'>Yours</span></div>"
@@ -3807,7 +4188,7 @@ def try_action(uid, action):
                                                                        "for approval, older versions and out-of-date ones are hidden.")
             elif action == PRIVACY_ACTIONS[3]:
                 recs = gateway.library_all(("planner", uid))
-                target = recs[0]["record_id"] if recs else "lib-none"     # any community workout: the role check refuses first
+                target = recs[0]["record_id"] if recs else "lib-none"
                 gateway.library_update(("planner", uid), target, {}, "planner edit attempt")
                 style, title, text = OK, "Changed", ""
             else:
@@ -3852,7 +4233,6 @@ def audit_frame(uid, n=12):
                         columns=["Time", "Who", "Tried to", "On", "Result"])
 
 
-# ---------------- My data ----------------
 def files_html(tech=False):
     files = [("Accounts and profiles", "Your sign-in details and the profile you filled in", "fitplan_users.db"),
              ("What your AI team remembers", "Your private memory, the community library and the access log", "fitplan_memory.db"),
@@ -3870,11 +4250,10 @@ def files_html(tech=False):
 
 
 DATA_TABLES = ["My account", "My profile", "My private memory", "Community library", "My conversations",
-               "Access log", "Team log", "My workouts", "My check-ins"]
+               "Access log", "Team log", "Run trace", "My workouts", "My check-ins"]
 
 
 def team_log_frame(uid, n=30):
-    """Every Coordinator decision for this member (newest first), read from the saved audit log."""
     items = sorted(store.search(("audit", "log"), limit=5000), key=lambda i: i.key, reverse=True)
     rows = [i.value for i in items if i.value["acting_for"] == uid and i.value["role"] == "coordinator"][:n]
     return pd.DataFrame([[r["time"].replace("T", " "), r["action"], r["target"], r.get("note", "")] for r in rows]
@@ -3882,7 +4261,6 @@ def team_log_frame(uid, n=30):
 
 
 def data_table(uid, which):
-    """Rows the signed-in member is allowed to see, straight from the files."""
     me = ("member", uid)
     if which == "My account":
         u = get_user(uid) or {}
@@ -3930,6 +4308,12 @@ def data_table(uid, which):
     elif which == "Team log":
         df = team_log_frame(uid)
         tech = 'fitplan_memory.db → namespace ("audit", "log"), rows with role = "coordinator", written by team_log() in Cell 15c'
+    elif which == "Run trace":
+        runs = run_list(me, uid)
+        df = pd.DataFrame([[r["run_id"], r["time"][:16].replace("T", " "), r["request"].removeprefix("Request: ")[:60],
+                            r["result"], r["steps"]] for r in runs]
+                          or [["", "", "(no runs yet)", "", ""]], columns=["Run", "Time", "Request", "Result", "Steps"])
+        tech = "fitplan_memory.db → table traces (run_id, user_id, time, agent, action, evidence, kind), read through the MemoryGateway"
     elif which == "My workouts":
         log = pd.read_csv(LOG_PATH)
         df = log[log["athlete_id"] == uid].tail(12)[["date", "exercise", "set_no", "reps", "weight_kg", "rpe"]]
@@ -3958,7 +4342,6 @@ def restart_table(before, after):
             f"<th>Before closing</th><th>After reopening</th><th>Same?</th></tr></thead><tbody>{body}</tbody></table></div>")
 
 
-# ---------------- My calendar ----------------
 ZONE_COL = {"green": "#16A34A", "yellow": "#D97706", "red": "#DC2626", None: "#94A3B8"}
 
 
@@ -3993,13 +4376,16 @@ def week_html(p):
     return f"<div class='week'>{cards}</div>"
 
 
-def day_head_html(d):
+def day_head_html(d, today_iso=None):
     if d["rest"]:
         return (f"<div class='panel'><h3 style='margin:0'>{date.fromisoformat(d['date']):%A %d %B} is a rest day</h3>"
                 "<div style='color:#5B6B82'>Recover, walk and stretch. You can still save a check-in for your sleep and soreness.</div></div>")
     exs = "".join(f"<li>{esc(it['label'])}</li>" for it in d["items"])
     return (f"<div class='panel'><h3 style='margin:0 0 4px'>{date.fromisoformat(d['date']):%A %d %B}: {esc(re.sub(r'[*]', '', d['session']))}</h3>"
-            f"<div style='color:#5B6B82;font-size:14px'>Today's workout. Tick each exercise you did below, then save your day.</div>"
+            f"<div style='color:#5B6B82;font-size:14px'>"
+            + ("Upcoming workout. You can tick it off on the day." if today_iso and d["date"] > today_iso
+               else "Past workout. Tick each exercise you did below, then save your day." if today_iso and d["date"] < today_iso
+               else "Today's workout. Tick each exercise you did below, then save your day.") + "</div>"
             f"<ul style='margin:8px 0 0 0'>{exs}</ul></div>")
 
 
@@ -4019,7 +4405,6 @@ def day_result_html(ck):
             f"  ·  effort {ck['rpe']:g}/10  ·  saved {ck['saved_at'][11:16]}</div></div></div>")
 
 
-# ---------------- Community feed (newest first, grouped by day) ----------------
 def community_feed_html(uid, filt="All"):
     want = FILTERS.get(filt)
     recs = [r for r in gateway.library_all(("member", uid)) if (r["status"] == want if want else r["status"] != "superseded")]
@@ -4063,7 +4448,6 @@ def copy_html(uid, rid):
             "<div class='rights'>This copy is private to you. Editing it never changes the original.</div></div>")
 
 
-# ---------------- Progress: history, charts, check-ins ----------------
 MAIN_LIFTS = ["barbell bench press", "barbell back squat", "overhead press", "barbell row", "romanian deadlift",
               "goblet squat", "dumbbell bench press", "lat pulldown"]
 
@@ -4075,7 +4459,7 @@ def progress_frames(uid):
     if df.empty:
         return empty
     df = _with_weeks(df)
-    df["week"] = df["week_start"].dt.strftime("%Y-%m-%d")           # sortable labels keep the weeks in order
+    df["week"] = df["week_start"].dt.strftime("%Y-%m-%d")
     df["e1rm"] = [e1rm(w, r) for w, r in zip(df["weight_kg"], df["reps"])]
     lifts = [l for l in MAIN_LIFTS if l in set(df["exercise"])][:4] or sorted(df["exercise"].unique())[:4]
     e = df[df["exercise"].isin(lifts)].groupby(["week_start", "week", "exercise"])["e1rm"].max().reset_index()
@@ -4136,6 +4520,32 @@ def has_history(uid):
 
 
 PAGE_CSS += """
+.chip {display:inline-block; font-size:12.5px; font-weight:700; padding:2px 10px; border-radius:999px; margin-right:4px}
+.chip.g {background:#ECFDF5; color:#0F5132; border:1px solid #A7E3CF}
+.chip.y {background:#FFFBEB; color:#7A4B00; border:1px solid #F5D48A}
+.chip.r {background:#FEF2F2; color:#991B1B; border:1px solid #F8C9C9}
+.chip.b {background:#EFF6FF; color:#1E3A8A; border:1px solid #BFD3FB}
+.evline {background:#fff; border:1px solid #E2E8F0; border-radius:12px; padding:9px 12px; margin:0 0 10px; font-size:14px}
+.evline .evd {color:#5B6B82; font-size:13.5px}
+.libcheck {margin-top:12px; font-size:14px}
+.libcheck table {width:100%; border-collapse:collapse; margin-top:6px; font-size:13px}
+.libcheck th {text-align:left; background:#F1F5F9; color:#334155; padding:6px 8px}
+.libcheck td {padding:6px 8px; border-bottom:1px solid #EEF2F7; vertical-align:top}
+.replanbox {border:1px solid #E2E8F0; border-radius:12px; padding:12px 14px; margin-bottom:12px; background:#fff}
+.replanbox .rptop {display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:15px}
+.replanbox .rptop span, .replanbox .rpwhy {color:#5B6B82; font-size:13.5px}
+.replanbox .rpwhy {font-style:italic; margin-top:4px}
+.cmp {display:flex; gap:12px; align-items:center; margin-top:10px; flex-wrap:wrap}
+.cday {flex:1; min-width:220px; border:1px solid #E2E8F0; border-radius:12px; padding:10px 12px}
+.cday h4 {margin:6px 0 4px; font-size:14.5px}
+.cday.old {background:#F8FAFC; color:#64748B} .cday.old .cex {text-decoration:line-through}
+.cday.new {border:2px solid #2563EB}
+.cex {font-size:13px; line-height:1.5; color:#334155}
+.carrow {font-size:24px; color:#2563EB}
+.rpcal {margin-top:10px; font-size:13.5px; color:#334155}
+.rpbanner {background:#FFFBEB; border:1px solid #F5D48A; border-radius:14px; padding:14px 16px; color:#7A4B00; font-size:14.5px; line-height:1.55}
+.rpbanner .rpt {font-weight:800; font-size:16.5px; margin-bottom:4px}
+.rpbanner .rpsmall {font-size:13px; margin-top:4px}
 .strip .wrap {display:grid !important; grid-template-columns:repeat(7, minmax(0, 1fr)); gap:8px}
 .strip.prev .wrap {grid-template-columns:1fr}
 .strip label {display:flex !important; flex-direction:column; align-items:flex-start !important; min-height:112px;
@@ -4185,8 +4595,6 @@ print("Pages ready.")
 # ==========================================================================
 # Cell 33 - Interface: build the app (all screens) and launch it
 # ==========================================================================
-# > Pressing Enter in any box submits that form (Gradio .submit events).
-# > Every screen is a Column; show() switches which one is visible.
 VIEWS = ["signin", "signup", "profile", "saved", "home"]
 
 
@@ -4200,7 +4608,7 @@ def summary_html(name, dob, goal, level, days, minutes, equipment, split):
             "".join(f"<div><span>{k}:</span> <b>{esc(v)}</b></div>" for k, v in items) + "</div></div>")
 
 
-TZ_JS3 = "(a, b, t) => [a, b, Intl.DateTimeFormat().resolvedOptions().timeZone]"   # the device's time zone, sent at sign-in
+TZ_JS3 = "(a, b, t) => [a, b, Intl.DateTimeFormat().resolvedOptions().timeZone]"
 CAL_WAYS = ["Send to my email (easiest)", "Calendar link"] + (["Google Calendar (live)"] if CAL_READY else [])
 CAL_WAY_KIND = {CAL_WAYS[0]: "email", CAL_WAYS[1]: "link", "Google Calendar (live)": "google"}
 CAL_WAY_TEXT = {
@@ -4234,7 +4642,7 @@ def strip_css(elem, statuses, today_first=False):
 
 with gr.Blocks(title="FitPlan") as demo:
     user = gr.State(None)
-    tz_box = gr.Textbox(visible=False)                 # the member's time zone, read from their device at start
+    tz_box = gr.Textbox(visible=False)
     top = gr.HTML(topbar())
     with gr.Row(visible=False, elem_classes="nav") as app_nav:
         nav_dash = gr.Button("Dashboard", variant="primary", scale=0, min_width=100)
@@ -4247,7 +4655,6 @@ with gr.Blocks(title="FitPlan") as demo:
         gr.HTML("")
         logout = gr.Button("Sign out", scale=0, min_width=110)
 
-    # ---------- Sign in ----------
     with gr.Row(visible=True, equal_height=True) as signin_view:
         with gr.Column(scale=1, elem_classes="brand"):
             gr.HTML(BRAND)
@@ -4266,7 +4673,6 @@ with gr.Blocks(title="FitPlan") as demo:
             gr.HTML("<div class='tip' style='margin-top:10px'>New to FitPlan?</div>")
             go_signup = gr.Button("Create a new account", elem_classes="big")
 
-    # ---------- Create account ----------
     with gr.Row(visible=False, equal_height=True) as signup_view:
         with gr.Column(scale=1, elem_classes="brand"):
             gr.HTML(BRAND)
@@ -4287,7 +4693,6 @@ with gr.Blocks(title="FitPlan") as demo:
             gr.HTML("<div class='tip'>Tip: press <b>Enter</b> to create your account</div>")
             go_signin = gr.Button("Already have an account? Sign in", size="sm")
 
-    # ---------- Forgot password ----------
     with gr.Row(visible=False, equal_height=True) as forgot_view:
         with gr.Column(scale=1, elem_classes="brand"):
             gr.HTML(BRAND)
@@ -4303,7 +4708,6 @@ with gr.Blocks(title="FitPlan") as demo:
                 fp_paste_btn = gr.Button("Use this link")
             fp_back = gr.Button("Back to sign in", size="sm")
 
-    # ---------- Check your Gmail: the 6-digit code ----------
     pending = gr.State(None)
     with gr.Row(visible=False, equal_height=True) as verify_view:
         with gr.Column(scale=1, elem_classes="brand"):
@@ -4317,7 +4721,6 @@ with gr.Blocks(title="FitPlan") as demo:
             vf_resend = gr.Button("Didn't get it? Send a new code", size="sm", elem_classes="linkbtn")
             vf_back = gr.Button("Back to sign in", size="sm")
 
-    # ---------- Choose a new password (opened from the email link) ----------
     reset_token = gr.State("")
     with gr.Row(visible=False, equal_height=True) as reset_view:
         with gr.Column(scale=1, elem_classes="brand"):
@@ -4336,7 +4739,6 @@ with gr.Blocks(title="FitPlan") as demo:
             gr.HTML("<div class='tip'>Tip: press <b>Enter</b> to save</div>")
             rs_back = gr.Button("Back to sign in", size="sm")
 
-    # ---------- Profile: three short steps ----------
     with gr.Column(visible=False) as profile_view:
         gr.HTML("<div class='h2'>Set up your profile</div><div class='sub'>Three short steps. Your AI team uses this "
                 "to plan your training. You can change it any time.</div>")
@@ -4387,7 +4789,6 @@ with gr.Blocks(title="FitPlan") as demo:
                 p_back3 = gr.Button("Back", elem_classes="big", scale=0, min_width=120)
                 p_save = gr.Button("Save my profile", variant="primary", elem_classes="big", scale=0, min_width=220)
 
-    # ---------- Profile saved ----------
     with gr.Column(visible=False, elem_classes="card") as saved_view:
         saved_html = gr.HTML("")
         with gr.Row():
@@ -4395,7 +4796,6 @@ with gr.Blocks(title="FitPlan") as demo:
             go_data = gr.Button("See where my data is saved", elem_classes="big", scale=0, min_width=260)
             edit_profile = gr.Button("Edit my answers", elem_classes="big", scale=0, min_width=180)
 
-    # ---------- Dashboard: your AI team at work ----------
     dash = gr.State({})
     thread = gr.State("")
     with gr.Column(visible=False) as home_view:
@@ -4404,6 +4804,10 @@ with gr.Blocks(title="FitPlan") as demo:
             dash_cal_prompt_html = gr.HTML("")
             dash_cal_yes = gr.Button("Yes, connect", variant="primary", scale=0, min_width=150)
             dash_cal_no = gr.Button("Not now", scale=0, min_width=110)
+        with gr.Row(visible=False, elem_classes="calprompt") as dash_replan_row:
+            dash_replan_html = gr.HTML("")
+            dash_replan_go = gr.Button("Review a new plan", variant="primary", scale=0, min_width=180)
+            dash_replan_keep = gr.Button("Keep my plan", scale=0, min_width=140)
         with gr.Row(equal_height=True, elem_classes="statusline"):
             dash_status = gr.HTML("")
             dash_cal_btn = gr.Button("Calendar settings", size="sm", scale=0, min_width=170)
@@ -4448,11 +4852,9 @@ with gr.Blocks(title="FitPlan") as demo:
             share_no = gr.Button("Keep it private", elem_classes="big", scale=0, min_width=170)
         other_page = gr.HTML("", visible=False)
 
-    # ---------- My calendar: check off each day, see the result, share it ----------
     cal_rid = gr.State("")
     with gr.Column(visible=False) as cal_view:
         cal_head = gr.HTML("<div class='h2'>My calendar</div>")
-        # ----- connect a calendar (one small bar + a chooser) -----
         with gr.Row(equal_height=True, elem_classes="connbar"):
             cal_conn_bar = gr.HTML("")
             cal_conn_open = gr.Button("Connect a calendar", variant="primary", scale=0, min_width=200)
@@ -4473,7 +4875,6 @@ with gr.Blocks(title="FitPlan") as demo:
             cal_conn_close = gr.Button("Close", size="sm", scale=0, min_width=100)
         cal_g_url = gr.Textbox(visible=False)
         cal_timer = gr.Timer(3, active=False)
-        # ----- today and the next 6 days, and the last 7 days -----
         cal_show_prev = gr.State(False)
         with gr.Row():
             cal_prev_btn = gr.Button("\u2190 Last 7 days", size="sm", scale=0, min_width=150)
@@ -4487,7 +4888,7 @@ with gr.Blocks(title="FitPlan") as demo:
                 cal_strip = gr.Radio([], label="Next 7 days", show_label=False, elem_classes="strip", elem_id="cal_strip")
         gr.HTML("<div class='mini'>Today is always first. A finished day stays here as Done for the rest of the day, then "
                 "moves into Last 7 days. Rest days are shown too. Tap a day to open it.</div>")
-        cal_plan = gr.Dropdown([], label="Saved plan", interactive=True, visible=False)   # set by the strip (kept for check-in)
+        cal_plan = gr.Dropdown([], label="Saved plan", interactive=True, visible=False)
         cal_week = gr.HTML("", visible=False)
         cal_day = gr.Radio([], label="Pick a day", visible=False)
         with gr.Column(visible=False) as cal_day_box:
@@ -4502,6 +4903,10 @@ with gr.Blocks(title="FitPlan") as demo:
                 cal_hrv = gr.Number(None, label="HRV in ms (from your watch, optional)")
             cal_save = gr.Button("Save my day", variant="primary", elem_classes="big")
         cal_msg = gr.HTML("")
+        with gr.Row(visible=False, elem_classes="calprompt") as cal_replan_row:
+            cal_replan_html = gr.HTML("")
+            cal_replan_go = gr.Button("Review a new plan", variant="primary", scale=0, min_width=180)
+            cal_replan_keep = gr.Button("Keep my plan", scale=0, min_width=140)
         cal_result = gr.HTML("")
         with gr.Column(visible=False, elem_classes="sharebox") as cal_share_box:
             cal_share_head = gr.HTML("")
@@ -4513,7 +4918,6 @@ with gr.Blocks(title="FitPlan") as demo:
                 cal_sh_no = gr.Button("Keep it private", elem_classes="big", scale=0, min_width=170)
         cal_sh_manual = gr.Button("Share this workout with the community", visible=False)
 
-    # ---------- Progress: history, charts and check-ins ----------
     with gr.Column(visible=False) as prog_view:
         gr.HTML("<div class='h2'>Progress</div><div class='sub'>Everything you logged, from your workouts and daily check-ins.</div>")
         prog_tiles = gr.HTML("")
@@ -4529,7 +4933,6 @@ with gr.Blocks(title="FitPlan") as demo:
         prog_history = gr.Dataframe(label="Workout history (newest first)", interactive=False, wrap=True)
         prog_targets = gr.Dataframe(label="Next week's targets (progression tool)", interactive=False, wrap=True)
 
-    # ---------- Community ----------
     with gr.Column(visible=False) as comm_view:
         gr.HTML("<div class='h2'>Community workouts</div><div class='sub'>Workouts members chose to share, newest first. "
                 "Save one to your workouts to use it in your own plans. Only the person who shared it can change the original.</div>")
@@ -4564,7 +4967,6 @@ with gr.Blocks(title="FitPlan") as demo:
                 c_my_save = gr.Button("Save my version", variant="primary")
         c_tech = gr.Checkbox(label="Behind the scenes (show the stored fields)", value=False)
 
-    # ---------- Privacy ----------
     with gr.Column(visible=False) as priv_view:
         gr.HTML("<div class='h2'>Who can see what</div><div class='sub'>Your profile and memory are private. Your AI helpers "
                 "work only for the person who is signed in.</div>")
@@ -4579,7 +4981,6 @@ with gr.Blocks(title="FitPlan") as demo:
         pv_tech = gr.Checkbox(label="Behind the scenes (show memory names and the access log)", value=False)
         pv_audit = gr.Dataframe(label="Access log (latest first)", interactive=False, visible=False)
 
-    # ---------- My data ----------
     with gr.Column(visible=False) as data_view:
         gr.HTML("<div class='h2'>Where your data is saved</div><div class='sub'>Everything stays on this device. "
                 "Pick a table to see exactly what is stored. You only ever see your own private rows.</div>")
@@ -4590,10 +4991,16 @@ with gr.Blocks(title="FitPlan") as demo:
             with gr.Column(scale=2):
                 d_which = gr.Radio(DATA_TABLES, value="My account", label="Show me", elem_classes="choice")
                 d_table = gr.Dataframe(interactive=False, wrap=True)
+                with gr.Column(visible=False) as tr_box:
+                    tr_run = gr.Dropdown([], label="Pick a run to see each step", interactive=True)
+                    tr_table = gr.Dataframe(interactive=False, wrap=True)
+                    gr.HTML("<div class='mini'>No passwords, keys or email codes are ever stored in a trace.</div>")
+                    with gr.Row():
+                        tr_csv = gr.DownloadButton("Download CSV", visible=False, scale=0, min_width=160)
+                        tr_json = gr.DownloadButton("Download JSON", visible=False, scale=0, min_width=160)
                 d_tech_txt = gr.Textbox(label="Behind the scenes: file and query", lines=2, interactive=False, visible=False)
         d_tech = gr.Checkbox(label="Show technical details (full folder path, queries)", value=False)
 
-    # ---------- Restart check ----------
     with gr.Column(visible=False) as restart_view:
         gr.HTML("<div class='h2'>Close FitPlan and open it again: nothing is lost</div><div class='sub'>This starts a brand-new "
                 "program that opens only the saved files, then compares what it finds with what was there before.</div>")
@@ -4611,7 +5018,6 @@ with gr.Blocks(title="FitPlan") as demo:
            "data": nav_data, "profile": nav_prof}
 
     def show(view, nav=None):
-        """Switch screens. The menu shows inside the app, and on the Profile screen when opened from the menu."""
         out = {col: gr.update(visible=(v == view)) for v, col in VIEW_COLS.items()}
         out[app_nav] = gr.update(visible=nav if nav is not None else (view in NAV and view != "profile") or view == "restart")
         for v, b_ in NAV.items():
@@ -4646,7 +5052,7 @@ with gr.Blocks(title="FitPlan") as demo:
 
     def render(d, uid, show_tech):
         paused_plan = d.get("status") == "pending" and d.get("plan")
-        reply = gr.update(value="", visible=False)                      # replies are chat bubbles now
+        reply = gr.update(value="", visible=False)
         bubbles = list(d.get("chat") or [])
         if d.get("reply") and not d.get("reply_done"):
             bubbles.append({"role": "assistant", "content": d["reply"]})
@@ -4654,7 +5060,12 @@ with gr.Blocks(title="FitPlan") as demo:
         return {team: team_html(d["checker"][0], d["coach"][0], d["checker"][1], d["coach"][1], d["handed"],
                                 d.get("co"), d.get("order"), d.get("qa")),
                 feed_box: feed_html(d["feed"], show_tech), report_box: report_html(d["report"]),
-                plan_box: plan_html(d["plan"], d["status"], d.get("feedback", ""), d.get("dates", "")), reply_box: reply,
+                plan_box: plan_html(d["plan"], d["status"], d.get("feedback", ""), d.get("dates", ""),
+                                    (d.get("report") or {}).get("evidence"), d.get("libcheck"), d.get("replan")), reply_box: reply,
+                approve_btn: gr.update(value=f"Approve plan v{d['replan']['new_version']}" if (d.get("replan") or {}).get("changes")
+                                       else "Save to my calendar"),
+                nosave_btn: gr.update(value=f"Keep plan v{d['replan']['new_version'] - 1}" if (d.get("replan") or {}).get("changes")
+                                      else "Don't save"),
                 decide_row: gr.update(visible=bool(paused_plan)), changes_row: gr.update(visible=False),
                 share_box: share_html(d["share"]), share_row: gr.update(visible=bool(d["share"])),
                 home_html: greet_html(uid), dash: d, sample_row: gr.update(visible=not has_history(uid)), chat: bubbles,
@@ -4662,7 +5073,6 @@ with gr.Blocks(title="FitPlan") as demo:
                 **dash_extras(uid)}
 
     def dash_extras(uid):
-        """The live date line and the calendar status (top of the Dashboard)."""
         if not uid:
             return {}
         n, c = now_for(uid), cal_connection(uid)
@@ -4680,7 +5090,7 @@ with gr.Blocks(title="FitPlan") as demo:
                 dash_cal_prompt: gr.update(visible=ask_now), dash_cal_prompt_html: prompt}
 
     def add(d, text, who, kind="done", tech_=""):
-        d["feed"] = [f for f in d["feed"] if f["kind"] != "now"]     # a finished step replaces its "working" line
+        d["feed"] = [f for f in d["feed"] if f["kind"] != "now"]
         d["feed"].append({"text": text, "who": who, "kind": kind, "tech": tech_})
 
     def stream_graph(uid, tid, payload, d, show_tech):
@@ -4694,13 +5104,19 @@ with gr.Blocks(title="FitPlan") as demo:
                 except StopIteration:
                     chunk = None
                 except Exception as e:
-                    print(f"ERROR: {e}")
-                    chunk = "error"
+                    print(f"ERROR: {type(e).__name__}: {e}")
+                    chunk = ("error", e)
             log = buf.getvalue()
             d["trace"] += log
             server_log(log, f"[{uid} {tid}] ")
-            if chunk == "error":
-                add(d, "Something went wrong. Please try again.", "FitPlan", "stop", log.strip()[-200:])
+            if isinstance(chunk, tuple) and chunk[0] == "error":
+                down = isinstance(chunk[1], ModelUnavailable)
+                msg = FAIL_MESSAGE if down else "Something went wrong, so nothing was saved. Please try again."
+                add(d, msg, "FitPlan", "stop", log.strip()[-200:])
+                d["co"] = ("done", "Stopped: " + ("the AI service did not respond" if down else "an error happened")
+                           + ". Nothing was saved", d["co"][2])
+                d["chat"].append({"role": "assistant", "content": msg})
+                d["reply"], d["reply_done"] = "", True
                 yield render(d, uid, show_tech)
                 return
             if chunk is None:
@@ -4734,6 +5150,7 @@ with gr.Blocks(title="FitPlan") as demo:
                 if node == "__interrupt__":
                     p = upd[0].value
                     if p["kind"] == "plan":
+                        d["libcheck"], d["replan"] = p.get("library_check") or [], p.get("replan") or {}
                         d["plan"], d["status"] = p["plan"], "pending"
                         d["dates"] = p.get("dates") or d.get("dates", "")
                         d["report"] = p.get("report") or d["report"]
@@ -4758,7 +5175,7 @@ with gr.Blocks(title="FitPlan") as demo:
                         text = "Plan written and safety-checked: fits your days, time and weight targets"
                 if node == "tools":
                     continue
-                if node == "coordinator":                    # Agent 3: assignments, report-backs and hand-offs
+                if node == "coordinator":
                     lg, nxt = upd.get("coordinator_log") or [], upd.get("next_step")
                     ev = next((e for e in reversed(lg) if e["event"] in ("assign", "report_back")), None)
                     if ev and ev["event"] == "assign":
@@ -4808,12 +5225,25 @@ with gr.Blocks(title="FitPlan") as demo:
                         add(d, "Suggested one of your steady workouts for the community (you decide later)",
                             "Progress Checker", "done", f"propose_share -> {upd['share_rid']} pending")
                     continue
+                if node == "check_plan_fit":
+                    rp = upd.get("replan")
+                    if rp is None:
+                        continue
+                    if rp.get("dates"):
+                        text = (f"Checked your upcoming days: {', '.join(f'{date.fromisoformat(x):%a %-d %b}' for x in rp['dates'])} "
+                                f"no longer fit ({rp['reason']})")
+                    else:
+                        text = "Checked your upcoming days: your plan still fits"
+                        d["reply"] = upd.get("reply", "")
+                        d["checker"], d["coach"] = ("ready", "Not needed this time"), ("ready", "Not needed this time")
                 if node in ("safety_response", "acknowledge", "coach_answer"):
                     d["reply"] = upd.get("reply", "")
                     if node == "coach_answer":
                         d["qa"] = ("done", "Answered your question. Reported back to the Coordinator")
                     else:
                         d["checker"], d["coach"] = ("ready", "Not needed this time"), ("ready", "Not needed this time")
+                    if node == "safety_response":
+                        d["co"] = ("done", "Safety reply sent. No agent was needed", d["co"][2])
                 if node == "starter_setup":
                     d["report"] = upd.get("progress_report") or {}
                 if node == "save_plan":
@@ -4847,7 +5277,7 @@ with gr.Blocks(title="FitPlan") as demo:
         d["today"] = today.isoformat()
         request, extra, base = msg_, {}, msg_
         if prev and prev.get("status") == "needs_dates" and prev.get("pending"):
-            base = prev["pending"]                                     # this message answers "which dates?"
+            base = prev["pending"]
             if is_yes(msg_) and prev.get("offer"):
                 request, extra = base, {"plan_start": prev["offer"]["start"], "plan_end": prev["offer"]["end"]}
             else:
@@ -4857,7 +5287,7 @@ with gr.Blocks(title="FitPlan") as demo:
         yield {**render(d, uid, show_tech), thread: tid, ask: ""}
         payload = {"session_user": uid, "athlete_id": uid, "request": request, "revisions": 0, "plan_start": "", "plan_end": "",
                    "date_answer": "", "today": today.isoformat(), **extra}
-        if dates:                                    # dates given directly by the app
+        if dates:
             payload.update(plan_start=dates[0], plan_end=dates[1])
         for out in stream_graph(uid, tid, payload, d, show_tech):
             yield out
@@ -4881,12 +5311,45 @@ with gr.Blocks(title="FitPlan") as demo:
         for out in stream_graph(uid, tid, Command(resume={"approved": yes}), d, show_tech):
             yield out
 
+    def replan_banner(uid):
+        if not uid:
+            return {dash_replan_row: gr.update(visible=False)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            fit = plan_fit_check(uid)
+        return {dash_replan_row: gr.update(visible=bool(fit)), dash_replan_html: replan_banner_html(fit)}
+
     def go_dashboard(uid):
         d = fresh_dash()
-        return {**show("home"), **render(d, uid, False), other_page: gr.update(visible=False), top: topbar(uid)}
+        return {**show("home"), **render(d, uid, False), other_page: gr.update(visible=False), top: topbar(uid),
+                **replan_banner(uid)}
+
+    def start_replan(uid, show_tech):
+        if not uid:
+            return
+        tid = f"ui-{uuid.uuid4().hex[:6]}"
+        d = fresh_dash()
+        today = today_for(uid)
+        d["today"] = today.isoformat()
+        d["chat"] = [{"role": "user", "content": "Please review my upcoming days after my new check-in."}]
+        add(d, "You asked your team to review your plan after your new check-in", "You", "done", f"thread_id={tid}")
+        yield {**show("home"), **render(d, uid, show_tech), thread: tid, top: topbar(uid), other_page: gr.update(visible=False),
+               dash_replan_row: gr.update(visible=False), cal_replan_row: gr.update(visible=False)}
+        payload = {"session_user": uid, "athlete_id": uid, "request": "Review my upcoming days after my new check-in",
+                   "replan_request": True, "revisions": 0, "plan_start": "", "plan_end": "", "date_answer": "",
+                   "today": today.isoformat()}
+        for out in stream_graph(uid, tid, payload, d, show_tech):
+            yield out
+
+    def keep_plan(uid):
+        if uid:
+            rid = new_run_id()
+            trace(uid, "Member", "New check-in: the app suggested a lighter plan", "", rid, kind="request")
+            trace(uid, "Approval", f"{member_name(uid)} chose to keep the current plan", "", rid, kind="approval")
+            trace(uid, "FitPlan", "kept current plan", "", rid, kind="result")
+        return {dash_replan_row: gr.update(visible=False), cal_replan_row: gr.update(visible=False),
+                cal_msg: box("okbox", "Kept your plan as it is. Nothing was changed.")}
 
     def go_dashboard_resume(uid, tid):
-        """Back to the dashboard. If a plan is still waiting for approval, it is reloaded from the checkpoint file."""
         d = fresh_dash()
         if tid:
             st = app.get_state({"configurable": {"thread_id": tid}})
@@ -4901,7 +5364,6 @@ with gr.Blocks(title="FitPlan") as demo:
                 add(d, "Reloaded your conversation from the saved file", "FitPlan", "done", f"app.get_state(thread_id={tid})")
         return {**show("home"), **render(d, uid, False), top: topbar(uid)}
 
-    # --- sign in ---
     def verify_screen(uid, note=""):
         u = get_user(uid) or {}
         return {**show("verify"), pending: uid, vf_code: "", vf_msg: note,
@@ -4917,8 +5379,8 @@ with gr.Blocks(title="FitPlan") as demo:
         ok, msg, uid = login(u, p)
         if not ok:
             return {si_msg: box("errbox", esc(msg))}
-        set_user_tz(uid, tz)                        # live date and time come from the member's own device
-        if needs_email_check(uid):                  # the email isn't confirmed yet: send a code first
+        set_user_tz(uid, tz)
+        if needs_email_check(uid):
             return {si_msg: "", si_pw: "", **verify_screen(uid, send_code_note(uid))}
         return enter_app(uid)
 
@@ -4942,20 +5404,18 @@ with gr.Blocks(title="FitPlan") as demo:
         return {**out, **show("profile"), **wizard(1), **profile_values(uid),
                 p_msg: box("okbox", note + "Now tell us about your training.") if note else ""}
 
-    # --- create account ---
     def on_signup(name, email, pw, pw2, agree):
         ok, msg, uid = create_account(name, email, pw, pw2, agree)
         if not ok:
             return {su_msg: box("errbox", esc(msg))}
         email = email.strip().lower()
-        if EMAIL_READY:                             # confirm the email with a 6-digit code
+        if EMAIL_READY:
             return {**verify_screen(uid, send_code_note(uid)), su_msg: "", su_pw: "", su_pw2: "", si_user: email}
         welcome_email(name.strip(), email)
         sent = f" We sent a confirmation email to <b>{esc(email)}</b>." if EMAIL_READY else ""
         return {**show("signin"), su_msg: "", su_pw: "", su_pw2: "", si_pw: "", si_msg: "", si_user: email,
                 si_note: box("okbox", f"Account created for <b>{esc(email)}</b>.{sent} Sign in to continue.")}
 
-    # --- forgot / reset password ---
     def on_forgot(email, request: gr.Request):
         ok, msg = request_password_reset(email, request)
         return {fp_msg: box("okbox" if ok else "errbox", esc(msg))}
@@ -4980,7 +5440,6 @@ with gr.Blocks(title="FitPlan") as demo:
         token = dict(request.query_params).get("reset") if request else None
         return open_reset(token) if token else {si_note: gr.update()}
 
-    # --- profile wizard ---
     def check_step1(name, dob, units, h, w):
         age = calc_age(dob)
         if not (name or "").strip():
@@ -5016,7 +5475,7 @@ with gr.Blocks(title="FitPlan") as demo:
             return {p_msg: box("errbox", esc(msg))}
         with contextlib.redirect_stdout(io.StringIO()):
             sync_profile(uid)
-        calendar_sync_later(uid)                 # a new workout time moves the Google Calendar events too
+        calendar_sync_later(uid)
         done = (f"<div class='done'><div class='tick'>&#10003;</div><div class='h2'>Your profile is saved, {esc(name)}</div>"
                 f"<div class='sub'>Your AI team now knows your goal, your {len(days)} training days and your equipment. "
                 f"It was saved to <b>fitplan_users.db</b> in your FitPlan folder.</div></div>")
@@ -5031,7 +5490,6 @@ with gr.Blocks(title="FitPlan") as demo:
         return {p_h: gr.update(label="Height (ft)" if imperial else "Height (cm)"),
                 p_w: gr.update(label="Weight (lb)" if imperial else "Weight (kg)")}
 
-    # ---------------- wiring ----------------
     ALL = list(VIEW_COLS.values()) + [user, top, si_note, si_user, si_pw, si_msg, su_msg, su_pw, su_pw2,
                                       pending, vf_head, vf_code, vf_msg, p_time, p_tz,
                                       cal_g_connect, cal_g_url, cal_timer, chat, dash_status, dash_cal_btn, dash_cal_prompt,
@@ -5043,7 +5501,9 @@ with gr.Blocks(title="FitPlan") as demo:
                                       p_name, p_dob, p_sex, p_units, p_h, p_w, p_goal, p_level, p_days, p_min,
                                       p_eq, p_split, p_pref, p_watch, p_consent, p_share,
                                       dash, thread, ask, team, reply_box, feed_box, report_box, plan_box,
-                                      decide_row, changes_row, fb, share_box, share_row, other_page,
+                                      decide_row, changes_row, fb, share_box, share_row, other_page, approve_btn, nosave_btn,
+                                      dash_replan_row, dash_replan_html, cal_replan_row, cal_replan_html,
+                                      tr_box, tr_run, tr_table, tr_csv, tr_json,
                                       app_nav, nav_dash, nav_comm, nav_priv, nav_data, nav_cal, nav_prog, nav_prof, sample_row,
                                       cal_rid, cal_plan, cal_week, cal_day, cal_day_box, cal_day_head, cal_items, cal_sleep,
                                       cal_sore, cal_rpe, cal_watch_row, cal_rhr, cal_hrv, cal_msg, cal_result, cal_share_box,
@@ -5112,6 +5572,10 @@ with gr.Blocks(title="FitPlan") as demo:
     new_chat.click(lambda uid: render(fresh_dash(), uid, False) | {thread: ""}, user, ALL)
     tech.change(lambda d, t: feed_html((d or {}).get("feed", []), t), [dash, tech], feed_box)
     approve_btn.click(lambda uid, tid, d, t: (yield from on_decide(True, "", uid, tid, d, t)), [user, thread, dash, tech], ALL)
+    dash_replan_go.click(lambda uid, t: (yield from start_replan(uid, t)), [user, tech], ALL)
+    cal_replan_go.click(lambda uid, t: (yield from start_replan(uid, t)), [user, tech], ALL)
+    dash_replan_keep.click(keep_plan, user, ALL)
+    cal_replan_keep.click(keep_plan, user, ALL)
     nosave_btn.click(lambda uid, tid, d, t: (yield from on_decide(False, "", uid, tid, d, t)), [user, thread, dash, tech], ALL)
     changes_btn.click(lambda: {changes_row: gr.update(visible=True)}, None, ALL)
     for ev in [fb.submit, fb_btn.click]:
@@ -5122,16 +5586,14 @@ with gr.Blocks(title="FitPlan") as demo:
     nav_dash.click(go_dashboard_resume, [user, thread], ALL)
 
     def logged(uid, fn, *a, **k):
-        """Run fn with its printed steps captured, then copy them to the server log."""
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             out = fn(*a, **k)
         server_log(buf.getvalue(), f"[{uid}] ")
         return out
 
-    # ----- Community -----
     def community_page(uid, filt, key, tech_, note="", my_key=None):
-        logged(uid, gateway.review_library)                  # the member always sees up-to-date statuses
+        logged(uid, gateway.review_library)
         choices = community_choices(uid, filt)
         keys = [k for _, k in choices]
         key = key if key in keys else (keys[0] if keys else None)
@@ -5202,9 +5664,7 @@ with gr.Blocks(title="FitPlan") as demo:
     c_my_list.change(lambda uid, f, k, t, mk: community_page(uid, f, k, t, "", mk), [user, c_filter, c_list, c_tech, c_my_list], ALL)
     c_my_save.click(community_update_copy, [user, c_my_list, c_my_ex, c_my_notes, c_filter, c_list, c_tech], ALL)
 
-    # ----- My calendar -----
     def conn_parts(uid, open_=None):
-        """The small calendar bar: which calendar is connected, and the chooser."""
         c = cal_connection(uid)
         u = get_user(uid) or {}
         icon_ok = "background:#DCFCE7;color:#166534"
@@ -5229,6 +5689,9 @@ with gr.Blocks(title="FitPlan") as demo:
                cal_email: (c or {}).get("email") or u.get("email") or "", cal_link_box: link_html(uid)}
         if open_ is not None:
             out[cal_chooser] = gr.update(visible=open_)
+            if open_:
+                way = next((w for w, k in CAL_WAY_KIND.items() if c and k == c["kind"] and w in CAL_WAYS), CAL_WAYS[0])
+                out.update({cal_way: way, **way_change(way)})
             if open_ and CAL_READY and not google_link(uid):
                 out[cal_g_url] = google_signin_url(uid, base_url() + "/google/callback")
         return out
@@ -5247,7 +5710,6 @@ with gr.Blocks(title="FitPlan") as demo:
                 "From URL). Anyone with this link can see your workout names and times, so keep it private.</div></div>")
 
     def strip_parts(uid, pick, show_prev):
-        """Today and the next 6 days (plus the last 7 days), every day shown, rest days too."""
         today, dm = today_for(uid), day_map(uid)
         words = {"nop": "No plan", "rest": "Rest", "done": "Done \u2713", "missed": "Missed", "today": "To do today", "up": "Upcoming"}
 
@@ -5318,7 +5780,7 @@ with gr.Blocks(title="FitPlan") as demo:
                        if r.get("plan_day") == f"{plan['plan_id']}:{idx}" and r["status"] in ("approved", "outdated")), None)
         out = {**show("calendar"), cal_plan: gr.update(choices=[(plan_label(p_), p_["plan_id"]) for p_ in plans], value=plan["plan_id"]),
                cal_week: week_html(plan), cal_day: gr.update(choices=[(day_label(x), str(i)) for i, x in enumerate(days)], value=str(idx)),
-               cal_day_box: gr.update(visible=True), cal_day_head: day_head_html(d),
+               cal_day_box: gr.update(visible=True), cal_day_head: day_head_html(d, today_for(uid).isoformat()),
                cal_items: gr.update(choices=[it["label"] for it in d["items"]], value=(ck or {}).get("done_labels", []),
                                     visible=not d["rest"]),
                cal_sleep: (ck or {}).get("sleep", 7.5), cal_sore: (ck or {}).get("soreness", 2), cal_rpe: (ck or {}).get("rpe", 8),
@@ -5345,7 +5807,9 @@ with gr.Blocks(title="FitPlan") as demo:
             return {cal_msg: box("errbox", esc(err))}
         note = box("okbox", "Day saved. Your sets are in your workout history"
                    + (", and your Progress Checker suggests sharing this workout." if rid else "."))
-        return calendar_page(uid, pid, idx, note)
+        fit = (res or {}).get("replan")
+        return {**calendar_page(uid, pid, idx, note), cal_replan_row: gr.update(visible=bool(fit)),
+                cal_replan_html: replan_banner_html(fit)}
 
     def calendar_share(uid, pid, idx, rid, yes, title, ex_text, notes):
         if not rid:
@@ -5378,7 +5842,7 @@ with gr.Blocks(title="FitPlan") as demo:
         if not uid or not google_link(uid):
             return {cal_timer: gr.Timer(active=True)}
         with db() as conn:
-            conn.execute("DELETE FROM cal_conn WHERE user_id=?", (uid,))   # one calendar at a time
+            conn.execute("DELETE FROM cal_conn WHERE user_id=?", (uid,))
         return {cal_timer: gr.Timer(active=False), cal_msg: box("okbox", "Google Calendar connected."), **conn_parts(uid, False)}
 
     def conn_sync(uid):
@@ -5417,7 +5881,6 @@ with gr.Blocks(title="FitPlan") as demo:
     cal_prev_btn.click(lambda uid, sp, a, b_: {cal_show_prev: not sp, **strip_parts(uid, a or b_, not sp)},
                        [user, cal_show_prev, cal_strip, cal_prev], ALL)
 
-    # ----- Dashboard: calendar prompt and settings -----
     def dash_cal_connect(uid):
         u = get_user(uid) or {}
         ok, m = connect_calendar(uid, "email", u.get("email"))
@@ -5433,7 +5896,6 @@ with gr.Blocks(title="FitPlan") as demo:
     dash_cal_no.click(dash_cal_skip, user, ALL)
     dash_cal_btn.click(lambda uid: calendar_page(uid, chooser=not cal_connection(uid)), user, ALL)
 
-    # ----- Progress -----
     def progress_page(uid, note=""):
         e, v = progress_frames(uid)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -5455,7 +5917,6 @@ with gr.Blocks(title="FitPlan") as demo:
     sample_btn.click(lambda uid: load_sample(uid, "home"), user, ALL)
     nav_prof.click(lambda uid: {**show("profile", True), **wizard(1), **profile_values(uid), p_msg: ""}, user, ALL)
 
-    # ----- Privacy -----
     def privacy_page(uid, tech_):
         return {**show("privacy"), pv_spaces: spaces_html(uid, tech_), pv_log: gr.update(visible=tech_),
                 pv_audit: gr.update(visible=tech_, value=audit_frame(uid)), pv_action: None,
@@ -5472,17 +5933,30 @@ with gr.Blocks(title="FitPlan") as demo:
     pv_tech.change(lambda uid, t: {pv_spaces: spaces_html(uid, t), pv_log: gr.update(visible=t),
                                    pv_audit: gr.update(visible=t, value=audit_frame(uid))}, [user, pv_tech], ALL)
 
-    # ----- My data -----
     def data_page(uid, which, tech_):
         df, q = data_table(uid, which)
-        return {**show("data"), d_files: files_html(tech_), d_table: df, d_tech_txt: gr.update(value=q, visible=tech_)}
+        out = {**show("data"), d_files: files_html(tech_), d_table: df, d_tech_txt: gr.update(value=q, visible=tech_),
+               tr_box: gr.update(visible=which == "Run trace")}
+        if which == "Run trace":
+            runs = run_list(("member", uid), uid)
+            pick = runs[0]["run_id"] if runs else None
+            out[tr_run] = gr.update(choices=[(f"{r['run_id']} · {r['request'].removeprefix('Request: ')[:40]}", r["run_id"])
+                                             for r in runs], value=pick)
+            out.update(trace_parts(uid, pick))
+        return out
+
+    def trace_parts(uid, run_id):
+        csv_p, json_p = trace_files(uid, run_id)
+        return {tr_table: trace_frame(uid, run_id),
+                tr_csv: gr.update(value=csv_p, visible=bool(csv_p)), tr_json: gr.update(value=json_p, visible=bool(json_p))}
+
+    tr_run.input(lambda uid, r: trace_parts(uid, r), [user, tr_run], ALL)
 
     nav_data.click(lambda uid, t: data_page(uid, "My account", t) | {d_which: "My account"}, [user, d_tech], ALL)
     go_data.click(lambda uid, t: data_page(uid, "My profile", t) | {d_which: "My profile"}, [user, d_tech], ALL)
     d_which.change(data_page, [user, d_which, d_tech], ALL)
     d_tech.change(data_page, [user, d_which, d_tech], ALL)
 
-    # ----- Restart check -----
     def restart_page(uid, tid):
         before = memory_counts(tid, uid)
         return {**show("restart"), r_status: box("okbox", "FitPlan is running. Press the button to check what survives a restart."),
@@ -5513,13 +5987,6 @@ with gr.Blocks(title="FitPlan") as demo:
     r_review.click(lambda uid, tid: go_dashboard_resume(uid, tid), [user, thread], ALL)
 
 
-# --------------------------------------------------------------------------
-# Launch. Three ways to open FitPlan:
-#  1. ngrok (a link that stays the SAME on every run): add the Colab secrets NGROK_AUTHTOKEN and
-#     NGROK_DOMAIN (your free static domain, e.g. something.ngrok-free.app). Needs `pip install ngrok`.
-#  2. Colab without ngrok: a temporary gradio.live link (changes on every run, lasts up to 1 week).
-#  3. Hugging Face Space: its own fixed address (https://<user>-<space>.hf.space).
-# --------------------------------------------------------------------------
 NGROK_TOKEN, NGROK_DOMAIN = secret("NGROK_AUTHTOKEN"), secret("NGROK_DOMAIN")
 
 if __name__ == "__main__" or os.environ.get("FITPLAN_LAUNCH") == "1":
@@ -5527,8 +5994,6 @@ if __name__ == "__main__" or os.environ.get("FITPLAN_LAUNCH") == "1":
     PORT = int(os.environ.get("PORT", "7860")) if ON_HOSTED else int(os.environ.get("FITPLAN_PORT", "7860"))
     use_ngrok = bool(NGROK_TOKEN) and not ON_HOSTED
     if ON_HOSTED:
-        # Render/Space: Gradio's start-up self-check gives up if the first page takes over 3 s, which a slow
-        # free server can miss. The host checks the app itself, so skip Gradio's check there.
         import gradio.networking
         gradio.networking.url_ok = lambda url: True
     demo.launch(share=(not ON_HOSTED) and (not use_ngrok) and os.environ.get("FITPLAN_SHARE", "1" if IN_COLAB else "0") == "1",
@@ -5547,7 +6012,7 @@ if __name__ == "__main__" or os.environ.get("FITPLAN_LAUNCH") == "1":
             demo.close()
             demo.launch(share=True, server_name="127.0.0.1", server_port=PORT, prevent_thread_lock=True,
                         theme=THEME, css=CSS + DASH_CSS + PAGE_CSS)
-    add_google_routes(demo.app)              # Google sends members back to /google/callback
+    add_google_routes(demo.app)
     print(f"Google sign-in comes back to: {base_url()}/google/callback  (add this exact address in Google Cloud)")
     if not IN_COLAB:
         demo.block_thread()
