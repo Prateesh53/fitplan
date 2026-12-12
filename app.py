@@ -55,6 +55,21 @@ if not key:
 os.environ["DEEPSEEK_API_KEY"] = key
 print("API key loaded:", bool(os.environ.get("DEEPSEEK_API_KEY")))
 
+for name in ("LANGSMITH_API_KEY", "LANGSMITH_TRACING", "LANGSMITH_PROJECT"):
+    if not os.environ.get(name):
+        try:
+            from google.colab import userdata
+            value = userdata.get(name)
+            if value:
+                os.environ[name] = value
+        except Exception:
+            pass
+os.environ.setdefault("LANGSMITH_PROJECT", "FitPlan")
+LANGSMITH_ON = os.environ.get("LANGSMITH_TRACING", "").lower() == "true" and bool(os.environ.get("LANGSMITH_API_KEY"))
+if os.environ.get("LANGSMITH_TRACING", "").lower() == "true" and not LANGSMITH_ON:
+    os.environ["LANGSMITH_TRACING"] = "false"
+print("LangSmith tracing:", f"on (project {os.environ['LANGSMITH_PROJECT']})" if LANGSMITH_ON else "off")
+
 
 # ==========================================================================
 # Cell 4 - Model check
@@ -2088,6 +2103,7 @@ class PlanState(TypedDict, total=False):
     date_answer: str
     today: str
     run_id: str
+    run_hint: str
     scope_answer: str
     scope_ask: dict
     sim: dict
@@ -3137,7 +3153,11 @@ def result_of(state):
 def traced(name, fn):
     def run(state):
         uid = state.get("athlete_id")
-        rid = new_run_id() if name == "load_memory" else (state.get("run_id") or ACTIVE_RUN.get(uid) or new_run_id())
+        hint = state.get("run_hint")
+        if name == "load_memory":
+            rid = hint if hint and hint != state.get("run_id") else new_run_id()
+        else:
+            rid = state.get("run_id") or ACTIVE_RUN.get(uid) or new_run_id()
         ACTIVE_RUN[uid] = rid
         SIM_LOCAL.flags = state.get("sim") or {}
         if name == "load_memory":
@@ -3778,6 +3798,18 @@ def build_app(checkpoint_path=CHECKPOINT_DB, the_store=None):
 
 app = build_app()
 print("Graph compiled:", len(app.get_graph().nodes) - 2, "nodes; checkpoints in", CHECKPOINT_DB)
+
+
+def graph_config(thread_id, uid, payload=None):
+    if isinstance(payload, dict):
+        rid = new_run_id()
+        payload["run_hint"] = rid
+        kind = "replan" if payload.get("replan_request") else "request"
+    else:
+        rid = (app.get_state({"configurable": {"thread_id": thread_id}}).values or {}).get("run_id", "")
+        kind = "approval"
+    return {"configurable": {"thread_id": thread_id}, "run_name": f"FitPlan {kind}", "tags": ["fitplan", kind],
+            "metadata": {"fitplan_run_id": rid, "member": uid, "thread_id": thread_id}}
 
 
 # ==========================================================================
@@ -5649,7 +5681,7 @@ with gr.Blocks(title="FitPlan") as demo:
         d["feed"].append({"text": text, "who": who, "kind": kind, "tech": tech_})
 
     def stream_graph(uid, tid, payload, d, show_tech):
-        cfg = {"configurable": {"thread_id": tid}}
+        cfg = graph_config(tid, uid, payload)
         it = iter(app.stream(payload, cfg, stream_mode=["updates", "debug"]))
         while True:
             buf = io.StringIO()

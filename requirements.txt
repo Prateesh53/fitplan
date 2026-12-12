@@ -1,6 +1,7 @@
 langgraph>=1.0
 langgraph-checkpoint-sqlite>=3.0
 langchain-core>=1.0
+langsmith>=0.3
 langchain-deepseek>=1.0
 pandas>=2.2
 gradio>=6.0
